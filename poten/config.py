@@ -42,7 +42,6 @@ class Gates:
 
 @dataclass(frozen=True)
 class Memory:
-    type: str
     d_k: Optional[int]
     hidden: Optional[int]
     layers: Layers
@@ -143,7 +142,6 @@ def _validate(cfg: Config) -> None:
     check(cfg.memory_read.b_init < 0, "memory_read.b_init must be negative")
     check(cfg.memory_read.b_sink_init < 0, "memory_read.b_sink_init must be negative")
     check(cfg.memory_read.pool in ("weighted", "mean"), "memory_read.pool must be weighted or mean")
-    check(cfg.memory.type in ("mlp", "linear"), "memory.type must be mlp or linear")
     for name in ("d_k", "hidden"):
         value = getattr(cfg.memory, name)
         check(value is None or value >= 1, f"memory.{name} must be at least 1")

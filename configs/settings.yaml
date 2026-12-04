@@ -11,7 +11,6 @@ memory_read:
   h_k_norm: false     # whether h keys go through Qwen3's k_norm
 
 memory:
-  type: mlp           # mlp | linear
   d_k: 256
   hidden: 512
   layers: {every: 4, start: 3}   # 0-indexed
