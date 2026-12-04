@@ -1,0 +1,87 @@
+# --- Python ---
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# --- Environments ---
+.venv/
+venv/
+env/
+.python-version
+
+# --- Secrets (never commit) ---
+.env
+.env.*
+*.env
+git.env
+secrets/
+
+# --- Data ---
+data/
+datasets/
+*.parquet
+*.arrow
+*.jsonl.gz
+CLAUDE.md
+plan.md
+
+# --- Model weights and checkpoints ---
+checkpoints/
+ckpt/
+runs/
+outputs/
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.gguf
+*.bin
+*.npy
+*.npz
+# Keep a tiny test fixture tracked by negating it explicitly, e.g.:
+# !tests/fixtures/tiny.pt
+
+# --- Experiment tracking and logs ---
+wandb/
+mlruns/
+lightning_logs/
+tensorboard/
+tb_logs/
+trackio/
+logs/
+*.log
+
+# --- Caches ---
+.cache/
+hf_cache/
+.huggingface/
+.torch_compile_cache/
+torchinductor_*/
+
+# --- Notebooks ---
+.ipynb_checkpoints/
+
+# --- Profiling and debugging ---
+*.prof
+*.nsys-rep
+*.ncu-rep
+*.pstats
+core.*
+
+# --- Editors and OS ---
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+
+# --- Claude Code (keep CLAUDE.md tracked) ---
+.claude/settings.local.json
