@@ -16,11 +16,14 @@ memory:
   hidden: 512
   layers: {every: 4, start: 3}   # 0-indexed
   momentum_reset: true           # U resets each segment
-  chunk: 1                       # 1 = exact sequential writes
+  chunk_size: 16                 # tokens per chunk; 1 = exact per-token write
   gates:                         # each maximum lies in (0, 1]
       eta_max: 0.5
       theta_max: 1.0
       alpha_max: 1e-2
+      eta_bias: 0.0              # initial gate biases; gate weights start at zero
+      theta_bias: 0.0
+      alpha_bias: -5.0
 
 discrepancy:
   gate_bias_init: -5.0

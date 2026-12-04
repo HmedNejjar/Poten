@@ -35,6 +35,9 @@ class Gates:
     eta_max: Optional[float]
     theta_max: Optional[float]
     alpha_max: Optional[float]
+    eta_bias: float
+    theta_bias: float
+    alpha_bias: float
 
 
 @dataclass(frozen=True)
@@ -44,7 +47,7 @@ class Memory:
     hidden: Optional[int]
     layers: Layers
     momentum_reset: bool
-    chunk: int
+    chunk_size: int
     gates: Gates
 
 
@@ -146,7 +149,7 @@ def _validate(cfg: Config) -> None:
         check(value is None or value >= 1, f"memory.{name} must be at least 1")
     check(cfg.memory.layers.every >= 1, "memory.layers.every must be at least 1")
     check(cfg.memory.layers.start >= 0, "memory.layers.start must not be negative")
-    check(cfg.memory.chunk >= 1, "memory.chunk must be at least 1")
+    check(cfg.memory.chunk_size >= 1, "memory.chunk_size must be at least 1")
     for name in ("eta_max", "theta_max", "alpha_max"):
         value = getattr(cfg.memory.gates, name)
         check(value is None or 0 < value <= 1, f"memory.gates.{name} must be in (0, 1]")
