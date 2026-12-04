@@ -1,0 +1,39 @@
+# Every key with its default. null marks an open value.
+segment:
+  C: 256              # segment length
+  rho: 0.25           # read density, N_h = max(1, ceil(rho * C))
+
+memory_read:
+  n_sink: 2           # sink rows per layer
+  b_init: -5.0        # score bias on h row
+  b_sink_init: -5.0   # score bias on sink rows
+  pool: weighted      # weighted | mean
+  h_k_norm: false     # whether h keys go through Qwen3's k_norm
+
+memory:
+  type: mlp           # mlp | linear
+  d_k: 256
+  hidden: 512
+  layers: {every: 4, start: 3}   # 0-indexed
+  momentum_reset: true           # U resets each segment
+  chunk: 1                       # 1 = exact sequential writes
+  gates:                         # each maximum lies in (0, 1]
+      eta_max: 0.5
+      theta_max: 1.0
+      alpha_max: 1e-2
+
+discrepancy:
+  gate_bias_init: -5.0
+
+cms:
+  levels: 3           # adaptive levels; other keys arrive with step 6
+
+train:
+  lr: 3e-4
+  lr_bias: null       # learning rate of b and b_sink
+  weight_decay: 1e-2
+  seed: 0
+
+model:
+  name: null          # set by configs/imported_models/*.yaml
+  dtype: null

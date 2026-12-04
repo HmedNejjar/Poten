@@ -1,0 +1,193 @@
+"""Config schema, YAML chain (settings -> model -> exp -> key=value) and validation."""
+
+from dataclasses import dataclass, fields, is_dataclass
+from pathlib import Path
+from typing import Optional, get_args, get_origin, get_type_hints
+
+import yaml
+
+CONFIG_DIR = Path(__file__).resolve().parents[1] / "configs"
+
+
+@dataclass(frozen=True)
+class Segment:
+    C: int
+    rho: Optional[float]
+
+
+@dataclass(frozen=True)
+class MemoryRead:
+    n_sink: int
+    b_init: float
+    b_sink_init: float
+    pool: str
+    h_k_norm: bool
+
+
+@dataclass(frozen=True)
+class Layers:
+    every: int
+    start: int
+
+
+@dataclass(frozen=True)
+class Gates:
+    eta_max: Optional[float]
+    theta_max: Optional[float]
+    alpha_max: Optional[float]
+
+
+@dataclass(frozen=True)
+class Memory:
+    type: str
+    d_k: Optional[int]
+    hidden: Optional[int]
+    layers: Layers
+    momentum_reset: bool
+    chunk: int
+    gates: Gates
+
+
+@dataclass(frozen=True)
+class Discrepancy:
+    gate_bias_init: float
+
+
+@dataclass(frozen=True)
+class CMS:
+    levels: int
+
+
+@dataclass(frozen=True)
+class Train:
+    lr: Optional[float]
+    lr_bias: Optional[float]
+    weight_decay: Optional[float]
+    seed: int
+
+
+@dataclass(frozen=True)
+class Model:
+    name: Optional[str]
+    dtype: Optional[str]
+
+
+@dataclass(frozen=True)
+class Config:
+    segment: Segment
+    memory_read: MemoryRead
+    memory: Memory
+    discrepancy: Discrepancy
+    cms: CMS
+    train: Train
+    model: Model
+
+
+def _merge(base: dict, new: dict) -> dict:
+    out = dict(base)
+    for key, value in new.items():
+        if isinstance(value, dict) and isinstance(out.get(key), dict):
+            out[key] = _merge(out[key], value)
+        else:
+            out[key] = value
+    return out
+
+
+def _convert(kind, value, path: str):
+    """Check `value` against the annotated type and return it in that type."""
+    if is_dataclass(kind):
+        return _build(kind, value, path)
+    if get_origin(kind) is not None:  # Optional[X]
+        if value is None:
+            return None
+        kind = get_args(kind)[0]
+    if kind is float:
+        # PyYAML reads "1e-4" (no dot) as a string.
+        if isinstance(value, (int, float, str)) and not isinstance(value, bool):
+            try:
+                return float(value)
+            except ValueError:
+                pass
+    elif type(value) is kind:
+        return value
+    raise ValueError(f"{path}: expected {kind.__name__}, got {value!r}")
+
+
+def _build(cls, data, path: str = ""):
+    if not isinstance(data, dict):
+        raise ValueError(f"{path}: expected a mapping, got {data!r}")
+    names = [f.name for f in fields(cls)]
+    prefix = f"{path}." if path else ""
+    unknown = [prefix + str(k) for k in data if k not in names]
+    if unknown:
+        raise ValueError(f"unknown config keys: {', '.join(unknown)}")
+    missing = [prefix + n for n in names if n not in data]
+    if missing:
+        raise ValueError(f"missing config keys: {', '.join(missing)}")
+    hints = get_type_hints(cls)
+    return cls(**{n: _convert(hints[n], data[n], prefix + n) for n in names})
+
+
+def _validate(cfg: Config) -> None:
+    def check(ok: bool, message: str) -> None:
+        if not ok:
+            raise ValueError(message)
+
+    check(cfg.segment.C >= 1, "segment.C must be at least 1")
+    rho = cfg.segment.rho
+    check(rho is None or 0 < rho <= 1, "segment.rho must be in (0, 1]")
+    check(cfg.memory_read.n_sink >= 0, "memory_read.n_sink must not be negative")
+    check(cfg.memory_read.b_init < 0, "memory_read.b_init must be negative")
+    check(cfg.memory_read.b_sink_init < 0, "memory_read.b_sink_init must be negative")
+    check(cfg.memory_read.pool in ("weighted", "mean"), "memory_read.pool must be weighted or mean")
+    check(cfg.memory.type in ("mlp", "linear"), "memory.type must be mlp or linear")
+    for name in ("d_k", "hidden"):
+        value = getattr(cfg.memory, name)
+        check(value is None or value >= 1, f"memory.{name} must be at least 1")
+    check(cfg.memory.layers.every >= 1, "memory.layers.every must be at least 1")
+    check(cfg.memory.layers.start >= 0, "memory.layers.start must not be negative")
+    check(cfg.memory.chunk >= 1, "memory.chunk must be at least 1")
+    for name in ("eta_max", "theta_max", "alpha_max"):
+        value = getattr(cfg.memory.gates, name)
+        check(value is None or 0 < value <= 1, f"memory.gates.{name} must be in (0, 1]")
+    check(cfg.discrepancy.gate_bias_init < 0, "discrepancy.gate_bias_init must be negative")
+    check(cfg.cms.levels >= 0, "cms.levels must not be negative")
+
+
+def _read_yaml(path: Path) -> dict:
+    with open(path, encoding="utf-8") as f:
+        return yaml.safe_load(f) or {}
+
+
+def _override(item: str) -> dict:
+    """'a.b=1' -> {'a': {'b': 1}}"""
+    key, sep, text = item.partition("=")
+    if not sep:
+        raise ValueError(f"override must look like key=value, got {item!r}")
+    value = yaml.safe_load(text)
+    for part in reversed(key.split(".")):
+        value = {part: value}
+    return value
+
+
+def load(model: str, exp: Optional[str] = None, overrides: tuple = ()) -> Config:
+    """Load a config.
+
+    `model` and `exp` are names under configs/imported_models and configs/exp,
+    or paths to YAML files.
+    """
+
+    def resolve(name: str, folder: str) -> Path:
+        if str(name).endswith((".yaml", ".yml")):
+            return Path(name)
+        return CONFIG_DIR / folder / f"{name}.yaml"
+
+    data = _read_yaml(CONFIG_DIR / "settings.yaml")
+    data = _merge(data, _read_yaml(resolve(model, "imported_models")))
+    if exp is not None:
+        data = _merge(data, _read_yaml(resolve(exp, "exp")))
+    for item in overrides:
+        data = _merge(data, _override(item))
+    cfg = _build(Config, data)
+    _validate(cfg)
+    return cfg
