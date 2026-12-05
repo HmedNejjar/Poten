@@ -190,7 +190,7 @@ def test_initial_memory():
     for p, u, ref in zip(state.M_params, state.U, memory.initial()):
         assert p.shape == (3, *ref.shape) and u.shape == p.shape
         assert u.abs().sum() == 0
-    assert memory.read(state, torch.randn(3, 4, 256)).abs().max() == 0  # empty memory reads zero
+    assert memory.query(state, torch.randn(3, 4, 256)).abs().max() == 0  # empty memory reads zero
 
 
 @pytest.mark.parametrize("override", ["memory.d_k=null", "memory.hidden=null"])
@@ -199,11 +199,11 @@ def test_build_memory_needs_sizes(override):
         build_memory(load("qwen3_4b", overrides=[override]).memory)
 
 
-def test_read_matches_per_row_forward():
+def test_query_matches_per_row_forward():
     params = random_params(B=2)
     memory = MLPMemory(6, 10).double()
     q = torch.randn(2, 3, 6, dtype=DT)
-    out = memory.read(state_of(params), q)
+    out = memory.query(state_of(params), q)
     W1, b1, W2 = params
     torch.testing.assert_close(out[1, 2], W2[1] @ F.silu(W1[1] @ q[1, 2] + b1[1]))
 

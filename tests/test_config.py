@@ -26,10 +26,10 @@ def test_merge_order(tmp_path):
 
 
 def test_override_types():
-    cfg = load("qwen3_4b", overrides=["segment.rho=0.25", "train.lr=1e-4", "memory_read.h_k_norm=true"])
+    cfg = load("qwen3_4b", overrides=["segment.rho=0.25", "train.lr=1e-4", "memory_query.h_k_norm=true"])
     assert cfg.segment.rho == 0.25
     assert cfg.train.lr == 1e-4
-    assert cfg.memory_read.h_k_norm is True
+    assert cfg.memory_query.h_k_norm is True
 
 
 @pytest.mark.parametrize("override", ["segment.nope=1", "nope=1", "memory.gates.nope=1"])
@@ -45,8 +45,9 @@ def test_unknown_key(override):
         "segment.rho=1.5",
         "segment.C=0",
         "segment.C=2.5",
-        "memory_read.pool=max",
-        "memory_read.b_init=1",
+        "memory_query.pool=max",
+        "memory_query.pool_input=both",
+        "memory_query.b_init=1",
         "memory.gates.alpha_max=1.5",
         "memory.gates.theta_max=0",
         "memory.layers=3",

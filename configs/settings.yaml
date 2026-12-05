@@ -3,11 +3,12 @@ segment:
   C: 256              # segment length
   rho: 0.25           # read density, N_h = max(1, ceil(rho * C))
 
-memory_read:
+memory_query:
   n_sink: 2           # sink rows per layer
   b_init: -5.0        # score bias on h row
   b_sink_init: -5.0   # score bias on sink rows
   pool: weighted      # weighted | mean
+  pool_input: normed  # normed (input RMSNorm output) | raw (ablation)
   h_k_norm: false     # whether h keys go through Qwen3's k_norm
 
 memory:

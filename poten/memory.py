@@ -69,7 +69,7 @@ class MLPMemory(nn.Module):
         M_params = tuple(p.expand(batch, *p.shape) for p in self.initial())
         return MemoryState(M_params, tuple(torch.zeros_like(p) for p in M_params))
 
-    def read(self, state: MemoryState, q: Tensor) -> Tensor:
+    def query(self, state: MemoryState, q: Tensor) -> Tensor:
         """q: (B, N, d_k) -> M(q): (B, N, d_k). A forward pass only."""
         return self.forward_fn(state.M_params, q)
 

@@ -16,11 +16,12 @@ class Segment:
 
 
 @dataclass(frozen=True)
-class MemoryRead:
+class MemQuery:
     n_sink: int
     b_init: float
     b_sink_init: float
     pool: str
+    pool_input: str
     h_k_norm: bool
 
 
@@ -77,7 +78,7 @@ class Model:
 @dataclass(frozen=True)
 class Config:
     segment: Segment
-    memory_read: MemoryRead
+    memory_query: MemQuery
     memory: Memory
     discrepancy: Discrepancy
     cms: CMS
@@ -138,10 +139,11 @@ def _validate(cfg: Config) -> None:
     check(cfg.segment.C >= 1, "segment.C must be at least 1")
     rho = cfg.segment.rho
     check(rho is None or 0 < rho <= 1, "segment.rho must be in (0, 1]")
-    check(cfg.memory_read.n_sink >= 0, "memory_read.n_sink must not be negative")
-    check(cfg.memory_read.b_init < 0, "memory_read.b_init must be negative")
-    check(cfg.memory_read.b_sink_init < 0, "memory_read.b_sink_init must be negative")
-    check(cfg.memory_read.pool in ("weighted", "mean"), "memory_read.pool must be weighted or mean")
+    check(cfg.memory_query.n_sink >= 0, "memory_query.n_sink must not be negative")
+    check(cfg.memory_query.b_init < 0, "memory_query.b_init must be negative")
+    check(cfg.memory_query.b_sink_init < 0, "memory_query.b_sink_init must be negative")
+    check(cfg.memory_query.pool in ("weighted", "mean"), "memory_query.pool must be weighted or mean")
+    check(cfg.memory_query.pool_input in ("normed", "raw"), "memory_query.pool_input must be normed or raw")
     for name in ("d_k", "hidden"):
         value = getattr(cfg.memory, name)
         check(value is None or value >= 1, f"memory.{name} must be at least 1")
