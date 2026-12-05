@@ -67,7 +67,6 @@ class PotenAttention(nn.Module):
         self.scaling = base.scaling
         self.n_sink = cfg.n_sink
         self.h_k_norm = cfg.h_k_norm
-        f32 = dict(dtype=torch.float32)
 
         # Sinks: keys and values start at zero, so every sink score starts at exactly b_sink.
         self.K_sink = nn.Parameter(torch.zeros(self.n_kv, cfg.n_sink, self.head_dim, dtype=torch.float32))
