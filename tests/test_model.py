@@ -1,0 +1,232 @@
+"""Step 5: wrapped layers and the segment loop (memory only) on a tiny random Qwen3.
+
+Set POTEN_INTEGRATION=1 to also run the step-0 check on Qwen3-4B (needs a GPU with
+more than 8 GB and the weights from the Hub).
+"""
+
+import os
+
+import pytest
+import torch
+from transformers import Qwen3Config, Qwen3ForCausalLM
+
+from poten.config import load
+from poten.metrics import boundary_loss, mean_mass, relative_gap, token_nll
+from poten.model import PotenModel, memory_layer_ids, segmented_base_logits
+
+C, VOCAB, N_LAYERS = 8, 100, 8
+NEG_INF = float("-inf")
+
+
+def tiny_model(seed=0, **overrides):
+    torch.manual_seed(seed)
+    qc = Qwen3Config(hidden_size=64, num_attention_heads=4, num_key_value_heads=2, head_dim=16,
+                     intermediate_size=128, num_hidden_layers=N_LAYERS, vocab_size=VOCAB,
+                     attn_implementation="eager")
+    base = Qwen3ForCausalLM(qc).eval()
+    args = [f"segment.C={C}", "memory.d_k=8", "memory.hidden=16", "memory.chunk_size=4"]
+    args += [f"{k}={v}" for k, v in overrides.items()]
+    return PotenModel(base, load("qwen3_4b", overrides=args))
+
+
+def tokens(L=20, seed=1):
+    return torch.randint(0, VOCAB, (2, L), generator=torch.Generator().manual_seed(seed))
+
+
+@torch.no_grad()
+def switch_off_extra_rows(model):
+    for layer in model.layers:
+        layer.attn.b_sink.fill_(NEG_INF)
+        if layer.has_memory:
+            layer.attn.b.fill_(NEG_INF)
+
+
+@torch.no_grad()
+def activate_memory_rows(model):
+    """Nonzero memory and sink keys and values, so every path carries information."""
+    g = torch.Generator().manual_seed(5)
+    for layer in model.layers:
+        for name in ("K_sink", "V_sink") + (("Wk_h", "Wv_h") if layer.has_memory else ()):
+            p = getattr(layer.attn, name)
+            p.copy_(torch.randn(p.shape, generator=g))
+        if layer.has_memory:
+            layer.attn.b.fill_(0.0)
+
+
+# --- Structure ---------------------------------------------------------------------------
+
+def test_memory_layer_ids():
+    cfg = load("qwen3_4b").memory.layers
+    assert memory_layer_ids(36, cfg) == [3, 7, 11, 15, 19, 23, 27, 31, 35]
+    assert memory_layer_ids(8, cfg) == [3, 7]
+
+
+def test_base_frozen_and_added_parameters_float32():
+    model = tiny_model()
+    assert not any(p.requires_grad for p in model.base.parameters())
+    added = model.added_parameters()
+    assert added and all(p.dtype == torch.float32 for p in added.values())
+    memory_names = {n.split(".", 2)[2] for n in added if n.startswith("layers.3.")}
+    assert {"Wk_w", "Wv_w", "query.Wq", "query.w_s", "memory.W1", "memory.b1", "memory.W2",
+            "attn.Wk_h", "attn.Wv_h", "attn.b", "attn.K_sink", "attn.V_sink", "attn.b_sink"} <= memory_names
+    plain_names = {n.split(".", 2)[2] for n in added if n.startswith("layers.0.")}
+    assert plain_names == {"attn.K_sink", "attn.V_sink", "attn.b_sink"}
+
+
+def test_state_only_in_memory_layers():
+    model = tiny_model()
+    with torch.no_grad():
+        _, states, masses = model(tokens())
+    assert [s.memory is not None for s in states] == [i in (3, 7) for i in range(N_LAYERS)]
+    assert len(masses) == 3 and len(masses[0]) == N_LAYERS      # 20 tokens -> segments 8, 8, 4
+    for i in (3, 7):
+        assert states[i].memory.M_params[2].abs().sum() > 0     # the writes changed W2
+
+
+def test_rejects_segment_longer_than_C():
+    model = tiny_model()
+    with pytest.raises(ValueError):
+        model.forward_segment(tokens(L=C + 1), model.init_state(2))
+
+
+# --- Step-0 parity -------------------------------------------------------------------------
+
+@torch.no_grad()
+def test_parity_with_segmented_base_when_rows_are_off():
+    model = tiny_model()
+    switch_off_extra_rows(model)
+    toks = tokens()                                             # includes a short last segment
+    logits, _, masses = model(toks)
+    torch.testing.assert_close(logits, segmented_base_logits(model.base, toks, C))
+    assert all(m["sink"] == 0 and m["h"] == 0 for seg in masses for m in seg)
+
+
+@torch.no_grad()
+def test_step0_report_runs():
+    model = tiny_model()
+    toks = tokens()
+    logits, _, masses = model(toks)
+    nll, ref = token_nll(logits, toks), token_nll(segmented_base_logits(model.base, toks, C), toks)
+    gap = relative_gap(nll, ref)
+    assert abs(gap) < 0.5                                       # sanity only: there is no threshold
+    mass = mean_mass(masses, model.memory_layers)
+    assert len(mass["sink"]) == N_LAYERS and len(mass["h"]) == 2
+    assert all(0 < m < 1 for m in mass["sink"] + mass["h"])
+    split = boundary_loss(nll, C, width=2)
+    assert set(split) == {"boundary", "rest"}
+
+
+# --- Causality and state ----------------------------------------------------------------------
+
+@torch.no_grad()
+def test_causal_across_segments():
+    model = tiny_model()
+    activate_memory_rows(model)
+    toks = tokens()
+    logits, _, _ = model(toks)
+    for j in range(toks.shape[1]):
+        changed_toks = toks.clone()
+        changed_toks[:, j] = (changed_toks[:, j] + 1) % VOCAB
+        changed = (model(changed_toks)[0] - logits).abs().amax(dim=(0, 2)) > 1e-5
+        assert not changed[:j].any(), f"token {j} changed an earlier logit"
+        assert changed[j]
+
+
+@torch.no_grad()
+def test_segments_interact_only_through_memory():
+    model = tiny_model()
+    toks = tokens(L=2 * C)
+    later = toks[:, C:]
+    fresh = model.forward_segment(later, model.init_state(2))[0]
+
+    # With Wk_h = Wv_h = 0 the memory read has no effect, so segment 2 ignores segment 1.
+    carried = model(toks)[0][:, C:]
+    torch.testing.assert_close(carried, fresh)
+
+    # With active memory rows, segment 1 reaches segment 2 through M.
+    activate_memory_rows(model)
+    fresh = model.forward_segment(later, model.init_state(2))[0]
+    carried = model(toks)[0][:, C:]
+    assert (carried - fresh).abs().max() > 1e-4
+
+
+@torch.no_grad()
+def test_forward_equals_manual_segment_loop():
+    model = tiny_model()
+    activate_memory_rows(model)
+    toks = tokens()
+    states = model.init_state(2)
+    parts = []
+    for s in range(0, toks.shape[1], C):
+        out, states, _ = model.forward_segment(toks[:, s:s + C], states)
+        parts.append(out)
+    torch.testing.assert_close(model(toks)[0], torch.cat(parts, dim=1))
+
+
+@torch.no_grad()
+def test_raw_pool_input_runs():
+    model = tiny_model(**{"memory_query.pool_input": "raw"})
+    logits, _, _ = model(tokens())
+    assert torch.isfinite(logits).all()
+
+
+def test_gradients_reach_every_added_parameter_once_memory_is_open():
+    # At init Wk_h = Wv_h = 0, so nothing upstream of h gets a gradient. With them
+    # nonzero, the outer loss reaches every added parameter, through the writes too.
+    model = tiny_model()
+    activate_memory_rows(model)
+    with torch.no_grad():
+        for i in model.memory_layers:
+            model.layers[i].memory.W2.normal_(std=0.3)
+    toks = tokens()
+    token_nll(model(toks)[0], toks).mean().backward()
+    missing = [n for n, p in model.added_parameters().items() if p.grad is None or p.grad.abs().sum() == 0]
+    assert missing == []
+
+
+def test_initial_gradients_stop_at_h():
+    model = tiny_model()
+    toks = tokens()
+    token_nll(model(toks)[0], toks).mean().backward()
+    added = model.added_parameters()
+    assert added["layers.3.attn.Wv_h"].grad.abs().sum() > 0     # h != 0 from segment 2 on
+    assert added["layers.3.query.Wq"].grad is None or added["layers.3.query.Wq"].grad.abs().sum() == 0
+
+
+# --- Metrics ---------------------------------------------------------------------------------
+
+def test_token_nll_and_boundary_split():
+    logits = torch.randn(2, 6, 10)
+    toks = torch.randint(0, 10, (2, 6))
+    nll = token_nll(logits, toks)
+    manual = -logits[:, :-1].log_softmax(-1).gather(-1, toks[:, 1:, None])[..., 0]
+    torch.testing.assert_close(nll, manual)
+    assert relative_gap(nll, nll) == 0
+    split = boundary_loss(nll, C=3, width=1)                    # predictions from positions 0 and 3
+    torch.testing.assert_close(torch.tensor(split["boundary"]), nll[:, [0, 3]].mean())
+    torch.testing.assert_close(torch.tensor(split["rest"]), nll[:, [1, 2, 4]].mean())
+
+
+# --- Qwen3-4B ------------------------------------------------------------------------------------
+
+@pytest.mark.skipif(os.environ.get("POTEN_INTEGRATION") != "1", reason="set POTEN_INTEGRATION=1 to run on Qwen3-4B")
+@torch.no_grad()
+def test_step0_on_qwen3_4b():
+    from transformers import AutoTokenizer
+
+    cfg = load("qwen3_4b")
+    device = "cuda"
+    model = PotenModel.from_pretrained(cfg, device=device)
+    text = " ".join(["The quick brown fox jumps over the lazy dog."] * 120)
+    toks = AutoTokenizer.from_pretrained(cfg.model.name)(text, return_tensors="pt").input_ids[:, :3 * cfg.segment.C]
+    toks = toks.to(device)
+    ref = segmented_base_logits(model.base, toks, cfg.segment.C)
+
+    logits, _, masses = model(toks)
+    gap = relative_gap(token_nll(logits, toks), token_nll(ref, toks))
+    print(f"\nstep-0 gap at b = {cfg.memory_query.b_init}: {gap:.4%}")
+    print("mass:", mean_mass(masses, model.memory_layers))
+
+    switch_off_extra_rows(model)
+    logits, _, _ = model(toks)
+    torch.testing.assert_close(logits.float(), ref.float(), atol=1e-2, rtol=1e-2)
