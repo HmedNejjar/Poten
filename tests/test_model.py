@@ -1,4 +1,4 @@
-"""Step 5: wrapped layers and the segment loop (memory only) on a tiny random Qwen3.
+"""Steps 5 and 6a: wrapped layers, discrepancy, CMS and the segment loop on a tiny random Qwen3.
 
 Set POTEN_INTEGRATION=1 to also run the step-0 check on Qwen3-4B (needs a GPU with
 more than 8 GB and the weights from the Hub).
@@ -24,7 +24,8 @@ def tiny_model(seed=0, **overrides):
                      intermediate_size=128, num_hidden_layers=N_LAYERS, vocab_size=VOCAB,
                      attn_implementation="eager")
     base = Qwen3ForCausalLM(qc).eval()
-    args = [f"segment.C={C}", "memory.d_k=8", "memory.hidden=16", "memory.chunk_size=4"]
+    args = [f"segment.C={C}", "memory.d_k=8", "memory.hidden=16", "memory.chunk_size=4",
+            "cms.hidden=16", "cms.gate_rank=4", "discrepancy.gate_rank=4"]
     args += [f"{k}={v}" for k, v in overrides.items()]
     return PotenModel(base, load("qwen3_4b", overrides=args))
 
@@ -35,22 +36,34 @@ def tokens(L=20, seed=1):
 
 @torch.no_grad()
 def switch_off_extra_rows(model):
+    """b = b_sink = b_g = -inf: no h or sink rows and no d injection (CMS levels are 0 at init)."""
     for layer in model.layers:
         layer.attn.b_sink.fill_(NEG_INF)
         if layer.has_memory:
             layer.attn.b.fill_(NEG_INF)
+            layer.discrepancy.gate.b_g.fill_(NEG_INF)
 
 
 @torch.no_grad()
 def activate_memory_rows(model):
-    """Nonzero memory and sink keys and values, so every path carries information."""
+    """Nonzero memory and sink rows, discrepancy and CMS levels, so every path carries information."""
     g = torch.Generator().manual_seed(5)
+
+    def randomize(module, *names, std=1.0):
+        for name in names:
+            p = getattr(module, name)
+            p.copy_(torch.randn(p.shape, generator=g) * std)
+
     for layer in model.layers:
-        for name in ("K_sink", "V_sink") + (("Wk_h", "Wv_h") if layer.has_memory else ()):
-            p = getattr(layer.attn, name)
-            p.copy_(torch.randn(p.shape, generator=g))
+        randomize(layer.attn, "K_sink", "V_sink")
+        for w in layer.cms.W_down:
+            w.copy_(torch.randn(w.shape, generator=g) * 0.1)
+        randomize(layer.cms.gates, "U", std=0.1)
         if layer.has_memory:
+            randomize(layer.attn, "Wk_h", "Wv_h")
             layer.attn.b.fill_(0.0)
+            randomize(layer.discrepancy, "Wo_cms", std=0.1)
+            randomize(layer.discrepancy.gate, "U_a", "U_d", std=0.1)
 
 
 # --- Structure ---------------------------------------------------------------------------
@@ -70,7 +83,10 @@ def test_base_frozen_and_added_parameters_float32():
     assert {"Wk_w", "Wv_w", "query.Wq", "query.w_s", "memory.W1", "memory.b1", "memory.W2",
             "attn.Wk_h", "attn.Wv_h", "attn.b", "attn.K_sink", "attn.V_sink", "attn.b_sink"} <= memory_names
     plain_names = {n.split(".", 2)[2] for n in added if n.startswith("layers.0.")}
-    assert plain_names == {"attn.K_sink", "attn.V_sink", "attn.b_sink"}
+    assert {"discrepancy.Wo_cms", "discrepancy.gate.U_a", "discrepancy.gate.b_g"} <= memory_names
+    cms_names = {"cms.W_gate.0", "cms.W_up.0", "cms.W_down.0", "cms.gates.V", "cms.gates.U", "cms.gates.b"}
+    assert plain_names == {"attn.K_sink", "attn.V_sink", "attn.b_sink"} | {
+        f"cms.{w}.{l}" for w in ("W_gate", "W_up", "W_down") for l in range(3)} | cms_names
 
 
 def test_state_only_in_memory_layers():

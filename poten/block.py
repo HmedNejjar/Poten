@@ -1,6 +1,6 @@
 """One wrapped Qwen3 decoder layer: memory query, attention over [sink ; h ; x], write, MLP.
 
-Memory layer, one segment (step 5; CMS replaces the MLP in step 6):
+Memory layer, one segment:
 
     x~      = input_layernorm(x)                        frozen
     q, vis  = query(x~)                                 x if memory_query.pool_input = raw
@@ -11,9 +11,14 @@ Memory layer, one segment (step 5; CMS replaces the MLP in step 6):
     k, v    = a~ Wk_w^T, a~ Wv_w^T                      (B, T, d_k)
     eta, theta, alpha = gates(a~)
     M_t     = write(M_{t-1}, k, v, eta, theta, alpha, chunk_size)
-    out     = a + mlp(a~)                               frozen
+    d       = discrepancy(a, input_layernorm(a), Wq, M_{t-1})   causal prefix, pre-write memory
+    g       = gate(a~, rms_normalize(d))
+    z       = a + g * d                                 cast to the base dtype
+    n       = post_attention_layernorm(z)               frozen
+    out     = a + CMS(n, mlp(n))                        mlp frozen; CMS levels per sequence
 
-A layer without memory skips the query, h and the write: o, mass = attn(x~, cos, sin).
+A layer without memory skips the query, h, the write and d: o, mass = attn(x~, cos, sin),
+z = a, so n = a~.
 State is passed in and returned, never stored in the module.
 """
 
@@ -25,6 +30,7 @@ from torch import Tensor, nn
 
 from . import config
 from .attention import PotenAttention
+from .cms import CMS, CMSState, Discrepancy, rms_normalize
 from .gates import WriteGates
 from .mem_query import MemoryQuery
 from .memory import MemoryState, build_memory, write
@@ -34,6 +40,7 @@ from .memory import MemoryState, build_memory, write
 class LayerState:
     """One layer's per-sequence state. `memory` is None in layers without memory."""
     memory: MemoryState | None
+    cms: CMSState
 
 
 class PotenLayer(nn.Module):
@@ -43,6 +50,7 @@ class PotenLayer(nn.Module):
         self.has_memory = has_memory
         d_k = cfg.memory.d_k if has_memory else None
         self.attn = PotenAttention(base_layer.self_attn, d_k, cfg.memory_query)
+        self.cms = CMS(d, cfg.cms)
         if has_memory:
             if d_k is None:
                 raise ValueError("memory.d_k must be set")
@@ -54,9 +62,11 @@ class PotenLayer(nn.Module):
             # Write projections, d -> d_k, read the normed attention output a~.
             self.Wk_w = nn.Parameter(torch.randn(d_k, d, dtype=torch.float32) / math.sqrt(d))
             self.Wv_w = nn.Parameter(torch.randn(d_k, d, dtype=torch.float32) / math.sqrt(d))
+            self.discrepancy = Discrepancy(d, d_k, cfg.discrepancy)
 
     def init_state(self, batch: int) -> LayerState:
-        return LayerState(self.memory.init_state(batch) if self.has_memory else None)
+        memory = self.memory.init_state(batch) if self.has_memory else None
+        return LayerState(memory, self.cms.init_state(batch))
 
     def forward(self, x: Tensor, state: LayerState, cos: Tensor, sin: Tensor
                 ) -> tuple[Tensor, LayerState, dict]:
@@ -87,6 +97,16 @@ class PotenLayer(nn.Module):
             eta, theta, alpha = self.gates(attn32)
             memory = write(state.memory, k, v, eta, theta, alpha, self.chunk_size)
 
-        # 5. Final residual with the (frozen) MLP.
-        out = attn + base.mlp(attn_norm)
-        return (out, LayerState(memory), mass)
+            # 5. Discrepancy from M_{t-1} (pre-write), injected into this segment.
+            d = self.discrepancy(attn.float(), base.input_layernorm(attn).float(),
+                                 self.query.Wq, self.memory, state.memory)
+            g = self.discrepancy.gate(attn32, rms_normalize(d))
+            z = (attn.float() + g * d).to(attn.dtype)
+            z_norm = base.post_attention_layernorm(z)
+        else:
+            z_norm = attn_norm
+
+        # 6. CMS: the frozen MLP plus the gated adaptive levels.
+        cms_out = self.cms(z_norm, base.mlp(z_norm), state.cms)
+        out = attn + cms_out.to(attn.dtype)
+        return (out, LayerState(memory, state.cms), mass)
