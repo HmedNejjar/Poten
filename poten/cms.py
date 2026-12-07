@@ -1,0 +1,178 @@
+"""Discrepancy, injection gate, CMS levels and level gates (step 6a: forward path only).
+
+Memory layer, segment t, after attention (a = x + o):
+
+    abar_i  = mean_{j<=i} a_j                      causal prefix mean, raw
+    nbar_i  = mean_{j<=i} input_layernorm(a_j)
+    d_i     = abar_i - Wo_cms M_{t-1}(nbar_i Wq)   pre-write memory, same Wq as the read
+    a~_i    = post_attention_layernorm(a_i)
+    d^_i    = d_i / sqrt(mean_c d_ic^2 + eps)      parameter-free RMS norm
+    g_i     = sigmoid(U_a V_a a~_i + U_d V_d d^_i + b_g)
+    z_i     = a_i + g_i * d_i                      non-memory layers: z = a
+
+Every layer:
+
+    n       = post_attention_layernorm(z)
+    h_0     = base.mlp(n)                          frozen, computed by the caller
+    h_l     = W_down,l (silu(W_gate,l n) * W_up,l n)        l = 1..L, per-sequence weights
+    g_l     = sigmoid(U_l V [h_0; h_1; ...; h_L] + b_l)
+    CMS(n)  = h_0 + sum_l g_l * h_l
+    out     = a + CMS(n)
+
+Added parameters and per-sequence state are float32. State is passed in and returned,
+never stored in the module.
+"""
+
+import math
+from dataclasses import dataclass
+
+import torch
+import torch.nn.functional as F
+from torch import Tensor, nn
+
+from . import config
+from .memory import MemoryState, MLPMemory
+
+Params = tuple[Tensor, ...]
+
+
+@dataclass
+class CMSState:
+    """One layer's CMS state: per level (W_gate, W_up, W_down), each with a leading batch dim B."""
+    levels: tuple[Params, ...]
+
+
+# --- Plain functions ----------------------------------------------------------------
+
+def causal_mean(x: Tensor) -> Tensor:
+    """Prefix mean over tokens: out[:, i] = mean(x[:, :i+1]). x: (B, T, d) -> (B, T, d)."""
+    count = torch.arange(1, x.shape[1] + 1, device=x.device, dtype=x.dtype)
+    return x.cumsum(1) / count[None, :, None]
+
+
+def rms_normalize(x: Tensor, eps: float = 1e-6) -> Tensor:
+    """x / sqrt(mean over the last dim of x^2 + eps), with no learned scale."""
+    return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + eps)
+
+
+def level_forward(params: Params, n: Tensor) -> Tensor:
+    """One SwiGLU level with per-sequence weights.
+
+    params: W_gate (B, m, d), W_up (B, m, d), W_down (B, d, m); n: (B, T, d) -> (B, T, d).
+    """
+    W_gate, W_up, W_down = params
+    gate = n @ W_gate.transpose(-1, -2)                 # (B, T, m)
+    up = n @ W_up.transpose(-1, -2)                     # (B, T, m)
+    return (F.silu(gate) * up) @ W_down.transpose(-1, -2)
+
+
+# --- Discrepancy and injection gate (memory layers only) -----------------------------
+
+class InjectionGate(nn.Module):
+    """g_i = sigmoid(U_a V_a a~_i + U_d V_d d^_i + b_g). U = 0 at init, so g starts at sigmoid(b_g)."""
+
+    def __init__(self, d: int, cfg: config.Discrepancy):
+        super().__init__()
+        r = cfg.gate_rank
+        self.U_a = nn.Parameter(torch.zeros(d, r, dtype=torch.float32))
+        self.V_a = nn.Parameter(torch.randn(r, d, dtype=torch.float32) / math.sqrt(d))
+        self.U_d = nn.Parameter(torch.zeros(d, r, dtype=torch.float32))
+        self.V_d = nn.Parameter(torch.randn(r, d, dtype=torch.float32) / math.sqrt(d))
+        self.b_g = nn.Parameter(torch.full((d,), cfg.gate_bias_init, dtype=torch.float32))
+
+    def forward(self, attn_norm: Tensor, d_hat: Tensor) -> Tensor:
+        """attn_norm = a~, d_hat = d^: (B, T, d) float32 -> g: (B, T, d)."""
+
+        from_a = (attn_norm @ self.V_a.T) @ self.U_a.T      # (B, T, r) -> (B, T, d)
+
+        from_d = (d_hat @ self.V_d.T) @ self.U_d.T
+        return torch.sigmoid(from_a + from_d + self.b_g)
+
+
+class Discrepancy(nn.Module):
+    """d_i = abar_i - Wo_cms M_{t-1}(nbar_i Wq). Wo_cms = 0 at init, so d starts as abar."""
+
+    def __init__(self, d: int, d_k: int, cfg: config.Discrepancy):
+        super().__init__()
+        self.Wo_cms = nn.Parameter(torch.zeros(d, d_k, dtype=torch.float32))
+        self.gate = InjectionGate(d, cfg)
+
+    def forward(self, attn: Tensor, attn_in_norm: Tensor, Wq: Tensor,
+                memory: MLPMemory, memory_state: MemoryState) -> Tensor:
+        """The discrepancy d: (B, T, d) float32.
+
+        attn:          a, (B, T, d) float32
+        attn_in_norm:  input_layernorm(a), (B, T, d) float32
+        Wq:            the read's query projection, (d_k, d), shared with MemoryQuery
+        memory_state:  M_{t-1}, before this segment's write
+        """
+        # 1. Causal prefix means of the attention output and its input-norm.
+        abar = causal_mean(attn)                            # (B, T, d)
+        nbar = causal_mean(attn_in_norm)                    # (B, T, d)
+        # 2. Query the pre-write memory M_{t-1} with the shared Wq.
+        q = nbar @ Wq.T                                     # (B, T, d_k): one query per token
+        predicted = memory.query(memory_state, q)           # M_{t-1}(q): (B, T, d_k)
+        # 3. d = abar - predicted value back through Wo_cms.
+        return abar - predicted @ self.Wo_cms.T
+
+
+# --- CMS levels and level gates (every layer) ----------------------------------------
+
+class LevelGates(nn.Module):
+    """g_l = sigmoid(U_l V [h_0; ...; h_L] + b_l), l = 1..L. U = 0 at init, so g_l = sigmoid(b_l)."""
+
+    def __init__(self, d: int, cfg: config.CMS):
+        super().__init__()
+        L, r = cfg.levels, cfg.gate_rank
+        fan_in = (L + 1) * d
+        self.V = nn.Parameter(torch.randn(r, fan_in, dtype=torch.float32) / math.sqrt(fan_in))
+        self.U = nn.Parameter(torch.zeros(L, d, r, dtype=torch.float32))
+        self.b = nn.Parameter(torch.full((L, d), cfg.gate_bias_init, dtype=torch.float32))
+
+    def forward(self, h: list[Tensor]) -> Tensor:
+        """h = [h_0, h_1, ..., h_L], each (B, T, d) float32 -> gates (L, B, T, d)."""
+        # 1. Shared summary of all levels, then per-level logits via U.
+        summary = torch.cat(h, dim=-1) @ self.V.T           # (B, T, r), shared by every level
+        logits = torch.einsum("btr,ldr->lbtd", summary, self.U)
+        # 2. Sigmoid with the per-level bias.
+        return torch.sigmoid(logits + self.b[:, None, None, :])
+
+
+class CMS(nn.Module):
+    """Adaptive SwiGLU levels beside the frozen base MLP.
+
+    Initial level weights are outer parameters: W_gate, W_up ~ N(0, 1/d), W_down = 0,
+    so every h_l starts at exactly 0. Each sequence starts from a copy (step 6b updates it).
+    """
+
+    def __init__(self, d: int, cfg: config.CMS):
+        super().__init__()
+        m = cfg.hidden
+        self.W_gate = nn.ParameterList(nn.Parameter(torch.randn(m, d, dtype=torch.float32) / math.sqrt(d)) for _ in range(cfg.levels))
+        self.W_up = nn.ParameterList(nn.Parameter(torch.randn(m, d, dtype=torch.float32) / math.sqrt(d)) for _ in range(cfg.levels))
+        self.W_down = nn.ParameterList(nn.Parameter(torch.zeros(d, m, dtype=torch.float32)) for _ in range(cfg.levels))
+        self.gates = LevelGates(d, cfg)
+
+    def init_state(self, batch: int) -> CMSState:
+        """The initial level weights, copied (as views) for each sequence."""
+        return CMSState(tuple(tuple(p.expand(batch, *p.shape) for p in (g, u, w)) for g, u, w in zip(self.W_gate, self.W_up, self.W_down)))
+
+    def forward(self, n: Tensor, h_0: Tensor, state: CMSState) -> Tensor:
+        """CMS(n) = h_0 + sum_l g_l * h_l, as float32 (B, T, d).
+
+        n:   post_attention_layernorm(z), (B, T, d)
+        h_0: base.mlp(n), (B, T, d), computed by the caller in the base dtype
+        """
+        h_0 = h_0.float()
+        if not state.levels:
+            return h_0
+        n32 = n.float()
+        # 1. h_0 plus the adaptive levels h_1..h_L.
+        h = [h_0] + [level_forward(params, n32) for params in state.levels]
+        # 2. Level gates from the concatenated outputs.
+        gates = self.gates(h)                               # (L, B, T, d)
+        # 3. CMS(n) = h_0 + sum_l g_l * h_l.
+        out = h_0
+        for l, h_l in enumerate(h[1:]):
+            out = out + gates[l] * h_l
+        return out

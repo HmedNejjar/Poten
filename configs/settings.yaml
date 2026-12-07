@@ -26,10 +26,14 @@ memory:
       alpha_bias: -5.0
 
 discrepancy:
-  gate_bias_init: -5.0
+  gate_rank: 16       # rank of the injection gate's W_a and W_d
+  gate_bias_init: -5.0  # b_g
 
 cms:
-  levels: 3           # adaptive levels; other keys arrive with step 6
+  levels: 3           # adaptive levels F_1..F_3; inner-update keys arrive with step 6b
+  hidden: 512         # hidden width of each SwiGLU level
+  gate_rank: 64       # r, rank of the shared level-gate summary V: 4d -> r
+  gate_bias_init: 0.0 # b_l
 
 train:
   lr: 3e-4

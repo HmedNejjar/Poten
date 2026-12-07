@@ -53,12 +53,16 @@ class Memory:
 
 @dataclass(frozen=True)
 class Discrepancy:
+    gate_rank: int
     gate_bias_init: float
 
 
 @dataclass(frozen=True)
 class CMS:
     levels: int
+    hidden: int
+    gate_rank: int
+    gate_bias_init: float
 
 
 @dataclass(frozen=True)
@@ -154,7 +158,10 @@ def _validate(cfg: Config) -> None:
         value = getattr(cfg.memory.gates, name)
         check(value is None or 0 < value <= 1, f"memory.gates.{name} must be in (0, 1]")
     check(cfg.discrepancy.gate_bias_init < 0, "discrepancy.gate_bias_init must be negative")
+    check(cfg.discrepancy.gate_rank >= 1, "discrepancy.gate_rank must be at least 1")
     check(cfg.cms.levels >= 0, "cms.levels must not be negative")
+    check(cfg.cms.hidden >= 1, "cms.hidden must be at least 1")
+    check(cfg.cms.gate_rank >= 1, "cms.gate_rank must be at least 1")
 
 
 def _read_yaml(path: Path) -> dict:
