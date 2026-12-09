@@ -1,11 +1,11 @@
-"""Step 6a: discrepancy, injection gate, CMS levels and level gates (forward path only)."""
+"""Steps 6a and 6b: discrepancy, injection gate, CMS levels and level gates, inner-step helpers."""
 
 import pytest
 import torch
 import torch.nn.functional as F
 
 from poten.cms import (CMS, CMSState, Discrepancy, InjectionGate, LevelGates, causal_mean,
-                       level_forward, rms_normalize)
+                       inner_loss, level_forward, level_period, normalized_step, rms_normalize)
 from poten.config import load
 from poten.memory import MLPMemory
 
@@ -238,3 +238,96 @@ def test_config_rejects_bad_ranks():
         cfg(**{"discrepancy.gate_rank": 0})
     with pytest.raises(ValueError):
         cfg(**{"cms.hidden": 0})
+
+    with pytest.raises(ValueError):
+        cfg(**{"cms.inner_lr": -1e-3})
+    with pytest.raises(ValueError):
+        cfg(**{"cms.C_0": 0})
+
+
+# --- Inner-step helpers (6b) ---------------------------------------------------------
+
+def test_inner_loss_matches_per_token_cross_entropy():
+    V = 11
+    logits, toks = randn(B, T, V, seed=3), torch.randint(0, V, (B, T), generator=torch.Generator().manual_seed(4))
+    per_seq = [sum(F.cross_entropy(logits[b, i], toks[b, i + 1]) for i in range(T - 1)) / (T - 1) for b in range(B)]
+    torch.testing.assert_close(inner_loss(logits, toks), sum(per_seq))
+    # Summed over the batch: one sequence's loss does not depend on what else is in the batch.
+    torch.testing.assert_close(inner_loss(logits[:1], toks[:1]), per_seq[0])
+    # The last position (its target is in the next segment) is not used.
+    changed = logits.clone()
+    changed[:, -1] += 5.0
+    torch.testing.assert_close(inner_loss(changed, toks), inner_loss(logits, toks))
+    assert inner_loss(logits[:, :1], toks[:, :1]) is None
+
+
+def test_level_period():
+    assert [level_period(l, 2) for l in (1, 2, 3)] == [2, 4, 8]
+    assert [level_period(l, 1) for l in (1, 2, 3)] == [1, 2, 4]
+    with pytest.raises(ValueError):
+        level_period(0, 2)
+
+
+def level_params(seed=0):
+    return (randn(B, M, D, seed=seed), randn(B, M, D, seed=seed + 1), randn(B, D, M, seed=seed + 2))
+
+
+def per_sequence_norm(tensors):
+    return torch.cat([t.reshape(B, -1) for t in tensors], dim=1).norm(dim=1)
+
+
+def test_normalized_step_formula_and_bound():
+    lr = 0.1
+    params = level_params()
+    for scale in (1e-3, 1.0, 1e3):                          # small, medium and huge gradients
+        grad = tuple(g * scale for g in level_params(seed=10))
+        new = normalized_step(params, grad, lr)
+        norm = per_sequence_norm(grad)
+        for W, g, W_new in zip(params, grad, new):
+            torch.testing.assert_close(W_new, W - (lr / (norm + 1)).view(B, 1, 1) * g)
+        moved = per_sequence_norm([W_new - W for W, W_new in zip(params, new)])
+        assert (moved < lr).all()
+
+
+def test_normalized_step_norm_is_per_sequence():
+    lr = 0.1
+    params, grad = level_params(), level_params(seed=10)
+    bigger = tuple(torch.cat([g[:1] * 100, g[1:]]) for g in grad)   # only sequence 0 changes
+    a, b = normalized_step(params, grad, lr), normalized_step(params, bigger, lr)
+    for x, y in zip(a, b):
+        torch.testing.assert_close(x[1:], y[1:])
+
+
+def test_normalized_step_zero_gradient_is_finite_in_second_order():
+    params = tuple(p.requires_grad_() for p in level_params())
+    x = torch.ones((), requires_grad=True)
+    grad = tuple(torch.zeros_like(p) * x for p in params)   # exactly zero, but part of a graph
+    new = normalized_step(params, grad, 0.1)
+    for W, W_new in zip(params, new):
+        torch.testing.assert_close(W_new, W)
+    sum(w.sum() for w in new).backward()
+    assert torch.isfinite(x.grad) and all(torch.isfinite(p.grad).all() for p in params)
+
+
+def test_inner_update_schedule_mean_and_reset():
+    cms = CMS(D, cfg(**{"cms.C_0": 2, "cms.inner_lr": 0.1}).cms)
+    state = cms.init_state(B)
+    grads = tuple(tuple(torch.ones_like(W) for W in params) for params in state.levels)
+    expected = {2: {1}, 4: {1, 2}, 6: {1}, 8: {1, 2, 3}}
+    since = [0, 0, 0]                                       # segments since each level's update
+    for s in range(1, 9):
+        before = state
+        state = cms.inner_update(state, grads)
+        assert state.segment == s
+        for l in (1, 2, 3):
+            since[l - 1] += 1
+            old, new, G = before.levels[l - 1], state.levels[l - 1], state.grad_sum[l - 1]
+            if l in expected.get(s, set()):
+                # Mean of identical gradients = one gradient; then G_l resets to zero.
+                for x, y in zip(normalized_step(old, grads[l - 1], 0.1), new):
+                    torch.testing.assert_close(y, x)
+                assert all((g == 0).all() for g in G)
+                since[l - 1] = 0
+            else:
+                assert all(x is y for x, y in zip(old, new))
+                assert all((g == since[l - 1]).all() for g in G)

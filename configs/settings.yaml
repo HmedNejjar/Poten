@@ -30,10 +30,13 @@ discrepancy:
   gate_bias_init: -5.0  # b_g
 
 cms:
-  levels: 3           # adaptive levels F_1..F_3; inner-update keys arrive with step 6b
+  levels: 3           # adaptive levels F_1..F_3
   hidden: 512         # hidden width of each SwiGLU level
   gate_rank: 64       # r, rank of the shared level-gate summary V: 4d -> r
   gate_bias_init: 0.0 # b_l
+  inner_lr: 3e-2      # CMS learning rate for inner updates
+  C_0: 2              # level l updates every C_0 * 2^(l-1) segments
+  second_order: true  # training backpropagates through the inner gradients
 
 train:
   lr: 3e-4

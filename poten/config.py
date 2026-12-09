@@ -63,6 +63,9 @@ class CMS:
     hidden: int
     gate_rank: int
     gate_bias_init: float
+    inner_lr: float
+    C_0: int
+    second_order: bool
 
 
 @dataclass(frozen=True)
@@ -162,6 +165,8 @@ def _validate(cfg: Config) -> None:
     check(cfg.cms.levels >= 0, "cms.levels must not be negative")
     check(cfg.cms.hidden >= 1, "cms.hidden must be at least 1")
     check(cfg.cms.gate_rank >= 1, "cms.gate_rank must be at least 1")
+    check(cfg.cms.inner_lr >= 0, "cms.inner_lr must not be negative")
+    check(cfg.cms.C_0 >= 1, "cms.C_0 must be at least 1")
 
 
 def _read_yaml(path: Path) -> dict:

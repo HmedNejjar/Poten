@@ -1,4 +1,4 @@
-"""Discrepancy, injection gate, CMS levels and level gates (step 6a: forward path only).
+"""Discrepancy, injection gate, CMS levels and level gates, and the CMS inner step.
 
 Memory layer, segment t, after attention (a = x + o):
 
@@ -19,6 +19,15 @@ Every layer:
     CMS(n)  = h_0 + sum_l g_l * h_l
     out     = a + CMS(n)
 
+Inner step, after segment s (1-indexed) has run through all layers:
+
+    L_s     = mean_{i=0..T-2} CE(logits_i, token_{i+1}), summed over the batch
+    G_l    += grad_{W_l} L_s                       every layer and level
+    if s mod P_l == 0,  P_l = C_0 * 2^(l-1):
+        g_l  = G_l / n_l                           mean over the segments since the last update
+        W_l <- W_l - lr * g_l / (||g_l|| + 1)      norm over the level's 3 matrices, per sequence
+        G_l <- 0
+
 Added parameters and per-sequence state are float32. State is passed in and returned,
 never stored in the module.
 """
@@ -38,8 +47,16 @@ Params = tuple[Tensor, ...]
 
 @dataclass
 class CMSState:
-    """One layer's CMS state: per level (W_gate, W_up, W_down), each with a leading batch dim B."""
+    """One layer's CMS state.
+
+    levels:   per level (W_gate, W_up, W_down), each with a leading batch dim B
+    grad_sum: per level, the summed inner gradients G_l since its last update, same shapes
+              as `levels`; None before the first accumulation
+    segment:  segments seen so far in this sequence (s after segment s)
+    """
     levels: tuple[Params, ...]
+    grad_sum: tuple[Params, ...] | None = None
+    segment: int = 0
 
 
 # --- Plain functions ----------------------------------------------------------------
@@ -64,6 +81,44 @@ def level_forward(params: Params, n: Tensor) -> Tensor:
     gate = n @ W_gate.transpose(-1, -2)                 # (B, T, m)
     up = n @ W_up.transpose(-1, -2)                     # (B, T, m)
     return (F.silu(gate) * up) @ W_down.transpose(-1, -2)
+
+
+# --- Inner step helpers (step 6b) ---------------------------------------------------
+
+def inner_loss(logits: Tensor, tokens: Tensor) -> Tensor | None:
+    """L_s = mean_{i=0..T-2} CE(logits_i, token_{i+1}), summed over the batch, in float32.
+
+    logits: (B, T, vocab), tokens: (B, T). Returns a scalar, or None when T = 1.
+    """
+    B, T = tokens.shape
+    if T < 2:
+        return None
+    # Position i predicts token i+1; the last position's target is in the next segment.
+    pred = logits[:, :-1].float().reshape(B * (T - 1), -1)
+    target = tokens[:, 1:].reshape(B * (T - 1))
+    # Sum over the batch, mean over tokens: each sequence's gradient does not depend on B.
+    return F.cross_entropy(pred, target, reduction="sum") / (T - 1)
+
+
+def level_period(l: int, C_0: int) -> int:
+    """P_l = C_0 * 2^(l-1) for level l = 1..L."""
+    if l < 1:
+        raise ValueError(f"levels are numbered from 1, got {l}")
+    return C_0 * 2 ** (l - 1)
+
+
+def normalized_step(params: Params, grad: Params, lr: float) -> Params:
+    """W - lr * g / (||g|| + 1) for one level, each tensor (B, ...).
+
+    ||g|| is per sequence, over all three matrices of the level.
+    """
+    B = grad[0].shape[0]
+    # 1. Per-sequence norm over the whole level. vector_norm's backward is 0 at a zero
+    #    gradient (sqrt of a sum of squares would give NaN in the second-order backward).
+    norm = torch.linalg.vector_norm(torch.cat([g.reshape(B, -1) for g in grad], dim=1), dim=1)
+    scale = lr / (norm + 1)                             # (B,)
+    # 2. W <- W - scale * g, broadcast over each tensor's trailing dims.
+    return tuple(W - scale.view(B, *(1,) * (g.dim() - 1)) * g for W, g in zip(params, grad))
 
 
 # --- Discrepancy and injection gate (memory layers only) -----------------------------
@@ -152,10 +207,40 @@ class CMS(nn.Module):
         self.W_up = nn.ParameterList(nn.Parameter(torch.randn(m, d, dtype=torch.float32) / math.sqrt(d)) for _ in range(cfg.levels))
         self.W_down = nn.ParameterList(nn.Parameter(torch.zeros(d, m, dtype=torch.float32)) for _ in range(cfg.levels))
         self.gates = LevelGates(d, cfg)
+        self.inner_lr = cfg.inner_lr
+        self.C_0 = cfg.C_0
 
     def init_state(self, batch: int) -> CMSState:
         """The initial level weights, copied (as views) for each sequence."""
         return CMSState(tuple(tuple(p.expand(batch, *p.shape) for p in (g, u, w)) for g, u, w in zip(self.W_gate, self.W_up, self.W_down)))
+
+    def inner_update(self, state: CMSState, grads: tuple[Params, ...]) -> CMSState:
+        """Add this segment's inner gradients to G_l, advance the counter, update due levels.
+
+        grads: per level, grad_{W_l} L_s with the shapes of state.levels (already second
+        order or detached, as the caller chose). Due levels take a normalized_step with the
+        mean G_l / n_l and reset G_l to zero; the others keep their weights.
+        """
+        segment = state.segment + 1
+        # 1. G_l += grad_{W_l} L_s.
+        if state.grad_sum is None:
+            grad_sum = grads
+        else:
+            grad_sum = tuple(tuple(G + g for G, g in zip(G_l, g_l)) for G_l, g_l in zip(state.grad_sum, grads))
+
+        levels, sums = [], []
+        for l, (params, G_l) in enumerate(zip(state.levels, grad_sum), start=1):
+            period = level_period(l, self.C_0)
+            if segment % period == 0:
+                # 2. Due: step with the mean over the period's segments, then reset G_l.
+                #    The counter starts at each sequence's start, so n_l = period here.
+                mean = tuple(G / period for G in G_l)
+                levels.append(normalized_step(params, mean, self.inner_lr))
+                sums.append(tuple(torch.zeros_like(G) for G in G_l))
+            else:
+                levels.append(params)
+                sums.append(G_l)
+        return CMSState(tuple(levels), tuple(sums), segment)
 
     def forward(self, n: Tensor, h_0: Tensor, state: CMSState) -> Tensor:
         """CMS(n) = h_0 + sum_l g_l * h_l, as float32 (B, T, d).

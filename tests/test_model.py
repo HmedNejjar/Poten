@@ -1,4 +1,5 @@
-"""Steps 5 and 6a: wrapped layers, discrepancy, CMS and the segment loop on a tiny random Qwen3.
+"""Steps 5, 6a and 6b: wrapped layers, discrepancy, CMS, its inner step and the segment loop
+on a tiny random Qwen3.
 
 Set POTEN_INTEGRATION=1 to also run the step-0 check on Qwen3-4B (needs a GPU with
 more than 8 GB and the weights from the Hub).
@@ -10,6 +11,7 @@ import pytest
 import torch
 from transformers import Qwen3Config, Qwen3ForCausalLM
 
+from poten.cms import inner_loss, normalized_step
 from poten.config import load
 from poten.metrics import boundary_loss, mean_mass, relative_gap, token_nll
 from poten.model import PotenModel, memory_layer_ids, segmented_base_logits
@@ -109,7 +111,7 @@ def test_rejects_segment_longer_than_C():
 
 @torch.no_grad()
 def test_parity_with_segmented_base_when_rows_are_off():
-    model = tiny_model()
+    model = tiny_model(**{"cms.inner_lr": 0})                  # updates would move W_down off 0
     switch_off_extra_rows(model)
     toks = tokens()                                             # includes a short last segment
     logits, _, masses = model(toks)
@@ -168,7 +170,7 @@ def test_segments_interact_only_through_memory():
 
 @torch.no_grad()
 def test_forward_equals_manual_segment_loop():
-    model = tiny_model()
+    model = tiny_model(**{"cms.inner_lr": 0})                  # the loop without CMS updates
     activate_memory_rows(model)
     toks = tokens()
     states = model.init_state(2)
@@ -207,6 +209,152 @@ def test_initial_gradients_stop_at_h():
     added = model.added_parameters()
     assert added["layers.3.attn.Wv_h"].grad.abs().sum() > 0     # h != 0 from segment 2 on
     assert added["layers.3.query.Wq"].grad is None or added["layers.3.query.Wq"].grad.abs().sum() == 0
+
+
+# --- CMS inner step (6b) ---------------------------------------------------------------------
+
+def level_weights(states):
+    """Every layer's level weights, flat in the order cms_inner_step uses."""
+    return [W for st in states for params in st.cms.levels for W in params]
+
+
+def run_segments(model, toks, create_graph=False):
+    """The training loop by hand; returns the states after each segment."""
+    states, history = model.init_state(toks.shape[0]), []
+    for s in range(0, toks.shape[1], C):
+        seg = toks[:, s:s + C]
+        states = model.segment_level_views(states)
+        logits, states, _ = model.forward_segment(seg, states)
+        states = model.cms_inner_step(logits, seg, states, create_graph)
+        history.append(states)
+    return history
+
+
+def test_levels_update_exactly_on_schedule_and_by_less_than_lr():
+    model = tiny_model()
+    activate_memory_rows(model)
+    lr = model.layers[0].cms.inner_lr
+    history = run_segments(model, tokens(L=8 * C))
+    expected = {2: {1}, 4: {1, 2}, 6: {1}, 8: {1, 2, 3}}
+    previous = model.init_state(2)
+    for s, states in enumerate(history, start=1):
+        for layer_before, layer_after in zip(previous, states):
+            assert layer_after.cms.segment == s
+            for l in (1, 2, 3):
+                old, new = layer_before.cms.levels[l - 1], layer_after.cms.levels[l - 1]
+                moved = torch.cat([(b - a).reshape(2, -1) for a, b in zip(old, new)], dim=1).norm(dim=1)
+                if l in expected.get(s, set()):
+                    assert (moved > 0).all() and (moved < lr).all()
+                else:
+                    assert (moved == 0).all()
+        previous = states
+
+
+def test_inner_step_matches_manual_autograd():
+    model = tiny_model()
+    activate_memory_rows(model)
+    toks = tokens(L=2 * C)
+    lr, L = model.layers[0].cms.inner_lr, 3
+    states = model.init_state(2)
+    initial = level_weights(states)
+    grads = []
+    for s in (0, C):
+        seg = toks[:, s:s + C]
+        states = model.segment_level_views(states)              # gradient of this segment only
+        logits, states, _ = model.forward_segment(seg, states)
+        grads.append(torch.autograd.grad(inner_loss(logits, seg), level_weights(states), retain_graph=True))
+        states = model.cms_inner_step(logits, seg, states, create_graph=False)
+    # After segment 2 only level 1 has updated, with the mean of the two segments' gradients.
+    for k, st in enumerate(states):
+        for l in range(L):
+            idx = slice((k * L + l) * 3, (k * L + l) * 3 + 3)
+            g_sum = tuple(a + b for a, b in zip(grads[0][idx], grads[1][idx]))
+            if l == 0:
+                expected = normalized_step(tuple(initial[idx]), tuple(g / 2 for g in g_sum), lr)
+                for x, y in zip(st.cms.levels[l], expected):
+                    torch.testing.assert_close(x, y)
+                assert all((G == 0).all() for G in st.cms.grad_sum[l])
+            else:
+                for x, y in zip(st.cms.levels[l], initial[idx]):
+                    assert torch.equal(x, y)
+                for G, g in zip(st.cms.grad_sum[l], g_sum):
+                    torch.testing.assert_close(G, g)
+
+
+@torch.no_grad()
+def test_inner_lr_zero_equals_forward_without_updates():
+    toks = tokens(L=4 * C)
+
+    def manual(model):
+        states, parts = model.init_state(2), []
+        for s in range(0, toks.shape[1], C):
+            out, states, _ = model.forward_segment(toks[:, s:s + C], states)
+            parts.append(out)
+        return torch.cat(parts, dim=1)
+
+    model = tiny_model(**{"cms.inner_lr": 0})
+    activate_memory_rows(model)
+    torch.testing.assert_close(model(toks)[0], manual(model))
+    # With updates on, the first two segments are unchanged and the update after segment 2
+    # changes what follows.
+    model = tiny_model()
+    activate_memory_rows(model)
+    with_updates, without = model(toks)[0], manual(model)
+    torch.testing.assert_close(with_updates[:, :2 * C], without[:, :2 * C])
+    assert (with_updates[:, 2 * C:] - without[:, 2 * C:]).abs().max() > 1e-5
+
+
+def test_eval_and_training_forward_agree():
+    model = tiny_model()
+    activate_memory_rows(model)
+    toks = tokens(L=4 * C + 3)
+    train_logits, _, _ = model(toks)                                 # second order
+    with torch.no_grad():
+        eval_logits, eval_states, _ = model(toks)                    # first order, fresh leaves
+    torch.testing.assert_close(eval_logits, train_logits.detach())
+    assert not eval_logits.requires_grad
+    for st in eval_states:
+        tensors = [W for params in st.cms.levels for W in params]
+        tensors += [G for params in st.cms.grad_sum for G in params]
+        if st.memory is not None:
+            tensors += [*st.memory.M_params, *st.memory.U]
+        assert not any(t.requires_grad for t in tensors)
+
+
+@torch.no_grad()
+def test_causal_with_cms_updates():
+    model = tiny_model()
+    activate_memory_rows(model)
+    toks = tokens(L=4 * C + 3)                                       # level 1 updates twice, level 2 once
+    logits, _, _ = model(toks)
+    for j in range(toks.shape[1]):
+        changed_toks = toks.clone()
+        changed_toks[:, j] = (changed_toks[:, j] + 1) % VOCAB
+        changed = (model(changed_toks)[0] - logits).abs().amax(dim=(0, 2)) > 1e-5
+        assert not changed[:j].any(), f"token {j} changed an earlier logit"
+        assert changed[j]
+
+
+def outer_gradients(second_order):
+    model = tiny_model(**{"cms.second_order": second_order})
+    activate_memory_rows(model)
+    with torch.no_grad():
+        for i in model.memory_layers:
+            model.layers[i].memory.W2.normal_(std=0.3)
+    toks = tokens(L=5 * C)                                           # two updates of level 1
+    token_nll(model(toks)[0], toks).mean().backward()
+    return {n: p.grad for n, p in model.added_parameters().items()}
+
+
+def test_first_and_second_order_both_train_and_differ():
+    first, second = outer_gradients(False), outer_gradients(True)
+    for grads in (first, second):
+        assert all(g is not None and torch.isfinite(g).all() for g in grads.values())
+        # Through two CMS updates with the memory active, the writes still get gradients.
+        assert grads["layers.3.Wk_w"].abs().sum() > 0
+        assert grads["layers.0.cms.W_down.0"].abs().sum() > 0
+    diff = max((first[n] - second[n]).abs().max() / (second[n].abs().max() + 1e-12) for n in first)
+    assert diff > 1e-4
 
 
 # --- Metrics ---------------------------------------------------------------------------------
