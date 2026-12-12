@@ -70,6 +70,7 @@ def test_parity_with_rows_switched_off(setup):
     attn.b.fill_(NEG_INF)
     attn.b_sink.fill_(NEG_INF)
     attn.Wk_h.normal_()
+    attn.h_key_gain.fill_(1.0)
     attn.Wv_h.normal_()                      # nonzero rows still contribute nothing at -inf
     h, visible = memory_inputs()
     out, mass = attn(x, cos, sin, h, visible)
@@ -99,9 +100,10 @@ def test_gqa_each_kv_head_serves_its_query_group():
 def test_initial_parameters(setup):
     base, *_ = setup
     attn = poten(base)
-    for name in ("K_sink", "V_sink", "Wk_h", "Wv_h"):
+    for name in ("K_sink", "V_sink", "Wv_h", "h_key_gain"):
         assert getattr(attn, name).abs().sum() == 0, name
         assert getattr(attn, name).dtype == torch.float32, name
+    assert attn.Wk_h.abs().sum() > 0 and attn.Wk_h.dtype == torch.float32
     assert attn.b.item() == -5.0 and attn.b_sink.item() == -5.0
     assert attn.K_sink.shape == (2, 2, 16) and attn.Wk_h.shape == (32, D_K)
     names = {n for n, _ in poten(base, memory=False).named_parameters() if not n.startswith("base.")}
@@ -158,6 +160,7 @@ def test_h_row_reaches_only_tokens_after_its_window(setup):
     base, x, cos, sin = setup
     attn = poten(base)
     attn.Wk_h.normal_()
+    attn.h_key_gain.fill_(1.0)
     attn.Wv_h.normal_()
     h, visible = memory_inputs()
     out, _ = attn(x, cos, sin, h, visible)
@@ -173,6 +176,7 @@ def test_tokens_are_causal(setup):
     base, x, cos, sin = setup
     attn = poten(base)
     attn.Wk_h.normal_()
+    attn.h_key_gain.fill_(1.0)
     attn.Wv_h.normal_()
     attn.K_sink.normal_()
     attn.V_sink.normal_()
@@ -185,23 +189,6 @@ def test_tokens_are_causal(setup):
         assert not changed[:j].any()
 
 
-def test_h_keys_skip_k_norm_unless_asked(setup):
-    base, *_ = setup
-    h, _ = memory_inputs()
-    plain, normed = poten(base), poten(base, h_k_norm="true")
-    with torch.no_grad():
-        plain.Wk_h.normal_()
-        normed.Wk_h.copy_(plain.Wk_h)
-    K_plain, _ = plain.sink_h_rows(h, 2, torch.float32)
-    K_normed, _ = normed.sink_h_rows(h, 2, torch.float32)
-    K_h = K_plain[:, :, 2:]
-    torch.testing.assert_close(K_plain[:, :, :2], torch.zeros_like(K_plain[:, :, :2]))
-    torch.testing.assert_close(K_h, (h @ plain.Wk_h.T).view(2, 2, 2, 16).transpose(1, 2))
-    with torch.no_grad():
-        expected = base.k_norm(K_h.transpose(1, 2)).transpose(1, 2)
-    torch.testing.assert_close(K_normed[:, :, 2:], expected)
-
-
 # --- Training and precision ------------------------------------------------------------
 
 def test_gradients_reach_added_parameters(setup):
@@ -210,7 +197,7 @@ def test_gradients_reach_added_parameters(setup):
     h, visible = memory_inputs()
     out, _ = attn(x, cos, sin, h, visible)
     out.square().sum().backward()
-    for name in ("K_sink", "V_sink", "b_sink", "Wk_h", "Wv_h", "b"):
+    for name in ("K_sink", "V_sink", "b_sink", "h_key_gain", "Wv_h", "b"):
         grad = getattr(attn, name).grad
         assert grad is not None and grad.abs().sum() > 0, name
 

@@ -20,7 +20,7 @@ keeps a direct path to the initial values:
     U, G_l <- detached
 
 Parameter groups (AdamW, betas (0.9, 0.95)):
-    bias      b, b_sink                                       lr_bias, no weight decay
+    bias      b, b_sink, h-key gain                           lr_bias, no weight decay
     no_decay  b1, w_s, write-gate bias, b_g, level-gate b     lr, no weight decay
     decay     every other added parameter (matrices, sinks)   lr, weight_decay
 Schedule: linear warmup over `warmup` steps, then cosine decay to 10% of the peak at `steps`.
@@ -52,7 +52,7 @@ from .metrics import boundary_loss, layer_means, mean_mass, relative_gap, segmen
 from .model import PotenModel, segmented_base_logits
 
 BETAS = (0.9, 0.95)
-BIAS_SUFFIXES = (".attn.b", ".attn.b_sink")
+BIAS_SUFFIXES = (".attn.b", ".attn.b_sink", ".attn.h_key_gain")
 NO_DECAY_SUFFIXES = (".memory.b1", ".query.w_s", ".gates.proj.bias", ".gate.b_g", ".cms.gates.b")
 # Diagnostic gradient norms: name suffixes per group.
 DIAGNOSTICS = {"M_0": (".memory.W1", ".memory.b1", ".memory.W2"), "Wq": (".query.Wq",),
@@ -222,7 +222,10 @@ def validate(model: PotenModel, tokens: Tensor, C: int) -> dict:
 
     Returns the mean loss, the loss per segment index, the relative gap to the segmented
     base, the boundary-token loss, h and sink mass per layer, gate means (the injection
-    gate g, the level gates g_l, and eta, theta, alpha of the write), and the state:
+    gate g, the level gates g_l, and eta, theta, alpha of the write), the h keys
+        h_keys        {"gain", "score_std"}: {memory layer: the h-key gain s, and the std of
+                      the h scores across the queries that see each row (mean over segments)}
+    and the state:
         recall        {"before", "after"}: {memory layer: relative recall error of the
                       segment's own (k, v) under M_{t-1} and M_t, mean over segments}
         memory_drift  {memory layer: [||M_t - M_0|| per segment index]}
@@ -247,6 +250,7 @@ def validate(model: PotenModel, tokens: Tensor, C: int) -> dict:
             "boundary": boundary_loss(nll, C),
             "mass": mean_mass(masses, model.memory_layers),
             "gates": {key: layer_means(masses, key) for key in ("g", "level_gates", "eta", "theta", "alpha")},
+            "h_keys": {"gain": layer_means(masses, "h_key_gain"), "score_std": layer_means(masses, "h_score_std")},
             "recall": {key: layer_means(masses, f"recall_{key}") for key in ("before", "after")},
             "memory_drift": segment_means(masses, "memory_drift", n_segments),
             "level_drift": [torch.tensor([v[s] for v in level_drift.values()]).mean(0).tolist()

@@ -88,7 +88,8 @@ class PotenLayer(nn.Module):
                 ) -> tuple[Tensor, LayerState, dict]:
         """x: (B, T, d) in the base dtype -> out (B, T, d), the new state, and per-layer stats.
 
-        Stats (all detached): "sink", "h" attention mass; "eta", "theta", "alpha" write-gate
+        Stats (all detached): "sink", "h" attention mass; "h_key_gain", "h_score_std" (memory
+        layers, see PotenAttention.forward); "eta", "theta", "alpha" write-gate
         means, "g" injection-gate mean, "recall_before", "recall_after", "memory_drift"
         (memory layers, see memory_stats); "level_gates" and "level_drift" (L,) when CMS has
         levels.

@@ -63,6 +63,7 @@ def activate_memory_rows(model):
         randomize(layer.cms.gates, "U", std=0.1)
         if layer.has_memory:
             randomize(layer.attn, "Wk_h", "Wv_h")
+            layer.attn.h_key_gain.fill_(1.0)
             layer.attn.b.fill_(0.0)
             randomize(layer.discrepancy, "Wo_cms", std=0.1)
             randomize(layer.discrepancy.gate, "U_a", "U_d", std=0.1)

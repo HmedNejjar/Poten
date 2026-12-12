@@ -9,7 +9,7 @@ memory_query:
   b_sink_init: -5.0   # score bias on sink rows
   pool: weighted      # weighted | mean
   pool_input: normed  # normed (input RMSNorm output) | raw (ablation)
-  h_k_norm: false     # whether h keys go through Qwen3's k_norm
+  h_key_eps: 1.0      # eps of the h-key soft norm s·γ⊙x/√(mean x² + eps) (placeholder)
 
 memory:
   d_k: 256

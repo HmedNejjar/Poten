@@ -22,7 +22,7 @@ class MemQuery:
     b_sink_init: float
     pool: str
     pool_input: str
-    h_k_norm: bool
+    h_key_eps: float
 
 
 @dataclass(frozen=True)
@@ -166,6 +166,7 @@ def _validate(cfg: Config) -> None:
     check(cfg.memory_query.b_sink_init < 0, "memory_query.b_sink_init must be negative")
     check(cfg.memory_query.pool in ("weighted", "mean"), "memory_query.pool must be weighted or mean")
     check(cfg.memory_query.pool_input in ("normed", "raw"), "memory_query.pool_input must be normed or raw")
+    check(cfg.memory_query.h_key_eps > 0, "memory_query.h_key_eps must be positive")
     for name in ("d_k", "hidden"):
         value = getattr(cfg.memory, name)
         check(value is None or value >= 1, f"memory.{name} must be at least 1")
