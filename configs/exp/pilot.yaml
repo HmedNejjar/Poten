@@ -1,0 +1,11 @@
+# Placeholder: a short runnable stand-in to check the training loop end to end.
+# Random tokens, so the loss says nothing about memory; not a decision.
+data:
+  name: random
+train:
+  steps: 20
+  grad_accum: 2
+  save_every: 10
+  eval_every: 10
+  val_sequences: 2
+  warmup: 5

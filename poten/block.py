@@ -68,9 +68,30 @@ class PotenLayer(nn.Module):
         memory = self.memory.init_state(batch) if self.has_memory else None
         return LayerState(memory, self.cms.init_state(batch))
 
+    @torch.no_grad()
+    def memory_stats(self, before: MemoryState, after: MemoryState, k: Tensor, v: Tensor
+                     ) -> dict[str, Tensor]:
+        """Write diagnostics for one segment, on its own keys k and values v (B, T, d_k):
+
+            recall_before = sum ||M_{t-1}(k_i) - v_i||^2 / sum ||v_i||^2    (1 while M = M_0)
+            recall_after  = sum ||M_t(k_i) - v_i||^2 / sum ||v_i||^2
+            memory_drift  = mean over the batch of ||M_t - M_0||, over all of M's weights
+        """
+        v_sq = v.pow(2).sum()
+        recall = [(self.memory.query(s, k) - v).pow(2).sum() / v_sq for s in (before, after)]
+        drift_sq = sum((p - p0).pow(2).flatten(1).sum(1)
+                       for p, p0 in zip(after.M_params, self.memory.initial()))
+        return {"recall_before": recall[0], "recall_after": recall[1],
+                "memory_drift": drift_sq.sqrt().mean()}
+
     def forward(self, x: Tensor, state: LayerState, cos: Tensor, sin: Tensor
                 ) -> tuple[Tensor, LayerState, dict]:
-        """x: (B, T, d) in the base dtype -> out (B, T, d), the new state, and the attention mass.
+        """x: (B, T, d) in the base dtype -> out (B, T, d), the new state, and per-layer stats.
+
+        Stats (all detached): "sink", "h" attention mass; "eta", "theta", "alpha" write-gate
+        means, "g" injection-gate mean, "recall_before", "recall_after", "memory_drift"
+        (memory layers, see memory_stats); "level_gates" and "level_drift" (L,) when CMS has
+        levels.
         """
         base = self.base
         # 1. Pre-norm the input.
@@ -96,17 +117,20 @@ class PotenLayer(nn.Module):
             k, v = attn32 @ self.Wk_w.T, attn32 @ self.Wv_w.T          # (B, T, d_k)
             eta, theta, alpha = self.gates(attn32)
             memory = write(state.memory, k, v, eta, theta, alpha, self.chunk_size)
+            mass.update(eta=eta.mean().detach(), theta=theta.mean().detach(), alpha=alpha.mean().detach())
+            mass.update(self.memory_stats(state.memory, memory, k, v))
 
             # 5. Discrepancy from M_{t-1} (pre-write), injected into this segment.
             d = self.discrepancy(attn.float(), base.input_layernorm(attn).float(),
                                  self.query.Wq, self.memory, state.memory)
             g = self.discrepancy.gate(attn32, rms_normalize(d))
+            mass["g"] = g.mean().detach()
             z = (attn.float() + g * d).to(attn.dtype)
             z_norm = base.post_attention_layernorm(z)
         else:
             z_norm = attn_norm
 
         # 6. CMS: the frozen MLP plus the gated adaptive levels.
-        cms_out = self.cms(z_norm, base.mlp(z_norm), state.cms)
+        cms_out = self.cms(z_norm, base.mlp(z_norm), state.cms, stats=mass)
         out = attn + cms_out.to(attn.dtype)
         return (out, LayerState(memory, state.cms), mass)

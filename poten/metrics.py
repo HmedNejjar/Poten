@@ -1,4 +1,5 @@
-"""Losses and diagnostics: next-token loss, perplexity gap, boundary-token loss, row mass."""
+"""Losses and diagnostics: next-token loss, perplexity gap, boundary-token loss, row mass,
+per-layer means and per-segment means of the layer stats."""
 
 import math
 
@@ -41,3 +42,37 @@ def mean_mass(masses: list[list[dict]], memory_layers: list[int]) -> dict[str, l
     sink = [sum(m[l]["sink"].item() for m in masses) / len(masses) for l in range(n_layers)]
     h = [sum(m[l]["h"].item() for m in masses) / len(masses) for l in memory_layers]
     return {"sink": sink, "h": h}
+
+
+def segment_means(masses: list[list[dict]], key: str, n_segments: int
+                  ) -> dict[int, list[float | list[float]]]:
+    """One per-layer stat by segment index, averaged over sequences.
+
+    masses holds n_segments consecutive entries per sequence (as validate collects them), so
+    entry j is segment j % n_segments. Returns {layer: [mean for segment 0, 1, ...]}.
+    """
+    out = {}
+    for l in range(len(masses[0])):
+        if key not in masses[0][l]:
+            continue
+        per_segment = []
+        for s in range(n_segments):
+            mean = torch.stack([m[l][key] for m in masses[s::n_segments]]).float().mean(0)
+            per_segment.append(mean.item() if mean.dim() == 0 else mean.tolist())
+        out[l] = per_segment
+    return out
+
+
+def layer_means(masses: list[list[dict]], key: str) -> dict[int, float | list[float]]:
+    """Average one per-layer stat over segments, for the layers that report it.
+
+    masses[t][l][key] is a scalar tensor (one value per layer) or a (L,) tensor (one value
+    per CMS level). Returns {layer: mean} with a float or a list of floats.
+    """
+    out = {}
+    for l in range(len(masses[0])):
+        values = [m[l][key] for m in masses if key in m[l]]
+        if values:
+            mean = torch.stack(values).float().mean(0)
+            out[l] = mean.item() if mean.dim() == 0 else mean.tolist()
+    return out

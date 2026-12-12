@@ -39,10 +39,22 @@ cms:
   second_order: true  # training backpropagates through the inner gradients
 
 train:
-  lr: 3e-4
-  lr_bias: null       # learning rate of b and b_sink
-  weight_decay: 1e-2
+  lr: 3e-4            # matrices and the other biases
+  lr_bias: 3e-3       # b and b_sink, no weight decay
+  weight_decay: 1e-2  # matrices only
+  warmup: 100         # linear warmup steps, then cosine decay to 10%
+  seq_len: 4608       # tokens per sequence (18 segments at C = 256); change with C and cms.C_0
+  batch_size: 1
+  grad_accum: 8       # sequences per optimiser step = batch_size * grad_accum
+  bptt_segments: 4    # K, placeholder until peak memory is measured on the A100
+  steps: 2000         # placeholder
+  save_every: 200
+  eval_every: 200
+  val_sequences: 16
   seed: 0
+
+data:
+  name: null          # open: the user is checking candidates; random = stand-in for loop tests
 
 model:
   name: null          # set by configs/imported_models/*.yaml

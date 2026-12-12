@@ -88,14 +88,14 @@ class PotenAttention(nn.Module):
         """
         
         f32 = dict(dtype=torch.float32, device=device)
-        blocked = torch.tensor(float("-inf"), dtype=torch.float32)
+        blocked = torch.tensor(float("-inf"), **f32)
         sink = self.b_sink.to(device).expand(T, self.n_sink)
         if n_kept:
             h = torch.where(visible.to(device), self.b.to(device), blocked)          # (T, n_kept)
         else:
-            h = torch.zeros(T, 0, dtype=torch.float32)
+            h = torch.zeros(T, 0, **f32)
         future = torch.ones(T, T, dtype=torch.bool, device=device).triu(1)  # j > i
-        x = torch.zeros(T, T, dtype=torch.float32).masked_fill(future, float("-inf"))
+        x = torch.zeros(T, T, **f32).masked_fill(future, float("-inf"))
         return torch.cat([sink, h, x], dim=1)
 
     def base_qkv(self, x: Tensor, cos: Tensor, sin: Tensor) -> tuple[Tensor, Tensor, Tensor]:

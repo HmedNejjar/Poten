@@ -242,8 +242,19 @@ class CMS(nn.Module):
                 sums.append(G_l)
         return CMSState(tuple(levels), tuple(sums), segment)
 
-    def forward(self, n: Tensor, h_0: Tensor, state: CMSState) -> Tensor:
+    @torch.no_grad()
+    def level_drift(self, state: CMSState) -> Tensor:
+        """(L,): for each level, mean over the batch of ||W_l - W_l0|| over its three matrices,
+        for the weights this segment uses (updated through the previous segment)."""
+        initial = zip(self.W_gate, self.W_up, self.W_down)
+        return torch.stack([sum((W - W0).pow(2).flatten(1).sum(1) for W, W0 in zip(params, init)).sqrt().mean()
+                            for params, init in zip(state.levels, initial)])
+
+    def forward(self, n: Tensor, h_0: Tensor, state: CMSState, stats: dict | None = None) -> Tensor:
         """CMS(n) = h_0 + sum_l g_l * h_l, as float32 (B, T, d).
+
+        stats: if given, receives "level_gates", the mean of each g_l, and "level_drift"
+        (see level_drift), both (L,) detached.
 
         n:   post_attention_layernorm(z), (B, T, d)
         h_0: base.mlp(n), (B, T, d), computed by the caller in the base dtype
@@ -256,6 +267,9 @@ class CMS(nn.Module):
         h = [h_0] + [level_forward(params, n32) for params in state.levels]
         # 2. Level gates from the concatenated outputs.
         gates = self.gates(h)                               # (L, B, T, d)
+        if stats is not None:
+            stats["level_gates"] = gates.mean(dim=(1, 2, 3)).detach()
+            stats["level_drift"] = self.level_drift(state)
         # 3. CMS(n) = h_0 + sum_l g_l * h_l.
         out = h_0
         for l, h_l in enumerate(h[1:]):

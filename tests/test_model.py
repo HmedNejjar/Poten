@@ -392,5 +392,7 @@ def test_step0_on_qwen3_4b():
     print("mass:", mean_mass(masses, model.memory_layers))
 
     switch_off_extra_rows(model)
+    for layer in model.layers:
+        layer.cms.inner_lr = 0.0                                # updates would move W_down off 0
     logits, _, _ = model(toks)
     torch.testing.assert_close(logits.float(), ref.float(), atol=1e-2, rtol=1e-2)

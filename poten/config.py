@@ -73,7 +73,21 @@ class Train:
     lr: Optional[float]
     lr_bias: Optional[float]
     weight_decay: Optional[float]
+    warmup: int
+    seq_len: int
+    batch_size: int
+    grad_accum: int
+    bptt_segments: int
+    steps: int
+    save_every: int
+    eval_every: int
+    val_sequences: int
     seed: int
+
+
+@dataclass(frozen=True)
+class Data:
+    name: Optional[str]
 
 
 @dataclass(frozen=True)
@@ -90,6 +104,7 @@ class Config:
     discrepancy: Discrepancy
     cms: CMS
     train: Train
+    data: Data
     model: Model
 
 
@@ -167,6 +182,13 @@ def _validate(cfg: Config) -> None:
     check(cfg.cms.gate_rank >= 1, "cms.gate_rank must be at least 1")
     check(cfg.cms.inner_lr >= 0, "cms.inner_lr must not be negative")
     check(cfg.cms.C_0 >= 1, "cms.C_0 must be at least 1")
+    for name in ("lr", "lr_bias", "weight_decay"):
+        value = getattr(cfg.train, name)
+        check(value is None or value >= 0, f"train.{name} must not be negative")
+    check(cfg.train.warmup >= 0, "train.warmup must not be negative")
+    check(cfg.train.seq_len >= 2, "train.seq_len must be at least 2")
+    for name in ("batch_size", "grad_accum", "bptt_segments", "steps", "save_every", "eval_every", "val_sequences"):
+        check(getattr(cfg.train, name) >= 1, f"train.{name} must be at least 1")
 
 
 def _read_yaml(path: Path) -> dict:

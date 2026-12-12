@@ -46,12 +46,15 @@ class PotenModel(nn.Module):
 
     @classmethod
     def from_pretrained(cls, cfg: config.Config, device="cpu") -> "PotenModel":
-        """Load cfg.model.name in cfg.model.dtype; added parameters stay float32."""
+        """Load cfg.model.name in cfg.model.dtype; added parameters stay float32 and are
+        initialised from train.seed (seeded after the base is loaded, just before they are built)."""
         if cfg.model.name is None or cfg.model.dtype is None:
             raise ValueError("model.name and model.dtype must be set")
         
         base = AutoModelForCausalLM.from_pretrained(cfg.model.name, torch_dtype=getattr(torch, cfg.model.dtype), attn_implementation="eager")
-        return cls(base.to(device).eval(), cfg).to(device)
+        base = base.to(device).eval()
+        torch.manual_seed(cfg.train.seed)
+        return cls(base, cfg).to(device)
 
     def added_parameters(self) -> dict[str, nn.Parameter]:
         """Every trainable (added) parameter, by name."""
