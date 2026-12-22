@@ -1,5 +1,6 @@
 """Config schema, YAML chain (settings -> model -> exp -> key=value) and validation."""
 
+import datetime
 from dataclasses import dataclass, fields, is_dataclass
 from pathlib import Path
 from typing import Optional, get_args, get_origin, get_type_hints
@@ -7,6 +8,7 @@ from typing import Optional, get_args, get_origin, get_type_hints
 import yaml
 
 CONFIG_DIR = Path(__file__).resolve().parents[1] / "configs"
+DATA_NAMES = (None, "random", "fineweb_arxiv")
 
 
 @dataclass(frozen=True)
@@ -88,6 +90,8 @@ class Train:
 @dataclass(frozen=True)
 class Data:
     name: Optional[str]
+    dir: Optional[str]
+    paper_cutoff: Optional[str]
 
 
 @dataclass(frozen=True)
@@ -133,6 +137,8 @@ def _convert(kind, value, path: str):
                 return float(value)
             except ValueError:
                 pass
+    elif kind is str and isinstance(value, datetime.date):
+        return value.isoformat()            # PyYAML reads an unquoted 2024-01-01 as a date
     elif type(value) is kind:
         return value
     raise ValueError(f"{path}: expected {kind.__name__}, got {value!r}")
@@ -190,6 +196,12 @@ def _validate(cfg: Config) -> None:
     check(cfg.train.seq_len >= 2, "train.seq_len must be at least 2")
     for name in ("batch_size", "grad_accum", "bptt_segments", "steps", "save_every", "eval_every", "val_sequences"):
         check(getattr(cfg.train, name) >= 1, f"train.{name} must be at least 1")
+    check(cfg.data.name in DATA_NAMES, f"data.name must be one of {DATA_NAMES}")
+    if cfg.data.paper_cutoff is not None:
+        try:
+            datetime.date.fromisoformat(cfg.data.paper_cutoff)
+        except ValueError:
+            raise ValueError("data.paper_cutoff must be a date, YYYY-MM-DD") from None
 
 
 def _read_yaml(path: Path) -> dict:

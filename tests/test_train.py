@@ -66,7 +66,7 @@ def test_build_source_needs_a_data_name():
     cfg, _ = tiny()
     assert isinstance(build_source(cfg, VOCAB), RandomTokens)
     with pytest.raises(ValueError):
-        build_source(load("qwen3_4b"), VOCAB)                   # data.name is null by default
+        build_source(load("qwen3_4b"), VOCAB)                   # fineweb_arxiv needs data.dir
 
 
 def test_config_rejects_bad_train_values():
@@ -88,7 +88,7 @@ def test_param_groups_cover_every_added_parameter_once():
     def group_of(name):
         return next(k for k, g in groups.items() if any(p is added[name] for p in g["params"]))
 
-    for name in ("layers.3.attn.b", "layers.0.attn.b_sink"):
+    for name in ("layers.3.attn.b", "layers.0.attn.b_sink", "layers.3.attn.h_key_gain"):
         assert group_of(name) == "bias"
     for name in ("layers.3.memory.b1", "layers.3.query.w_s", "layers.3.gates.proj.bias",
                  "layers.3.discrepancy.gate.b_g", "layers.0.cms.gates.b"):
@@ -239,6 +239,57 @@ def test_validate_reports_every_metric():
     assert set(out["gates"]["alpha"]) == set(model.memory_layers)
     assert set(out["gates"]["level_gates"]) == set(range(N_LAYERS))
     assert not any(p.grad is not None for p in model.added_parameters().values())
+    n_segments = len(out["segment_loss"])
+    assert set(out["recall"]["before"]) == set(out["recall"]["after"]) == set(model.memory_layers)
+    assert set(out["h_keys"]["gain"]) == set(out["h_keys"]["score_std"]) == set(model.memory_layers)
+    assert all(len(v) == n_segments for v in out["memory_drift"].values())
+    assert set(out["memory_drift"]) == set(model.memory_layers)
+    assert len(out["level_drift"]) == n_segments and all(len(row) == 3 for row in out["level_drift"])
+    assert out["loss_by_source"] == {}                             # no sources passed
+
+
+def test_validate_loss_by_source():
+    _, model = tiny()
+    toks = tokens()
+    out = validate(model, toks, C, ["a", "b"])
+    for i, name in enumerate(["a", "b"]):
+        alone = validate(model, toks[i:i + 1], C)
+        assert out["loss_by_source"][name] == pytest.approx(alone["loss"], rel=1e-6)
+    assert out["loss"] == pytest.approx(sum(out["loss_by_source"].values()) / 2, rel=1e-6)
+
+
+@torch.no_grad()
+def test_memory_recall_and_drift_on_the_first_segment():
+    _, model = tiny()
+    toks = tokens()[:, :C]
+    states = model.init_state(2)
+    _, new_states, masses = model.forward_segment(toks, states)
+    for l in model.memory_layers:
+        layer, stats = model.layers[l], masses[l]
+        # M_0 = (W1, b1, W2 = 0) answers 0 to every key, so the error before the write is all of v.
+        assert stats["recall_before"].item() == pytest.approx(1.0, abs=1e-6)
+        assert 0 <= stats["recall_after"] < stats["recall_before"]  # the write stores something
+        drift = sum((p - p0).pow(2).flatten(1).sum(1)
+                    for p, p0 in zip(new_states[l].memory.M_params, layer.memory.initial())).sqrt().mean()
+        torch.testing.assert_close(stats["memory_drift"], drift)
+        assert drift > 0
+    for l in range(N_LAYERS):
+        assert (masses[l]["level_drift"] == 0).all()               # no CMS update before segment 1
+
+
+@torch.no_grad()
+def test_level_drift_follows_the_schedule_and_step_bound():
+    cfg, model = tiny()
+    _, _, masses = model(tokens())                                 # eval path, 5 segments
+    lr, C_0 = cfg.cms.inner_lr, cfg.cms.C_0
+    for s, per_layer in enumerate(masses):                         # segment s uses s earlier updates' worth
+        for l in range(N_LAYERS):
+            drift = per_layer[l]["level_drift"]
+            for level in range(1, 4):
+                n_updates = s // (C_0 * 2 ** (level - 1))
+                value = drift[level - 1].item()
+                assert (value == 0) == (n_updates == 0), (s, l, level)
+                assert value <= lr * n_updates + 1e-7                # each update moves a level by < lr
 
 
 # --- The run and checkpoints -------------------------------------------------------------------------
@@ -256,6 +307,12 @@ def test_run_logs_saves_and_trains(tmp_path):
     assert ["val" in r for r in log] == [False, True, False, True]
     assert all(math.isfinite(r["loss"]) and r["grad_norm"] > 0 for r in log)
     assert set(log[0]["grad_norms"]) == {"M_0", "Wq", "read", "write"}
+    step_tokens = cfg.train.grad_accum * cfg.train.batch_size * cfg.train.seq_len
+    for r in log:
+        assert r["peak_memory_gb"] is None                         # CPU: no CUDA peak
+        assert r["tokens_per_second"] == pytest.approx(step_tokens / r["seconds"])
+    assert set(log[1]["val"]["loss_by_source"]) == {"random"}
+    assert log[1]["val"]["loss_by_source"]["random"] == pytest.approx(log[1]["val"]["loss"])
     assert (tmp_path / "train_state.pt").exists() and (tmp_path / "outer.pt").exists()
     assert not list(tmp_path.glob("*.tmp"))
     outer = torch.load(tmp_path / "outer.pt", weights_only=False)

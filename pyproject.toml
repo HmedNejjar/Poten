@@ -12,10 +12,13 @@ dependencies = [
     "transformers>=4.51",
     "huggingface-hub>=0.34,<1.0",
     "pyyaml",
+    "numpy",
+    "pyarrow",
 ]
 
 [project.optional-dependencies]
 dev = ["pytest"]
+data = ["pyarrow"]            # scripts/prepare_data.py reads parquet
 
 [tool.setuptools]
 packages = ["poten"]

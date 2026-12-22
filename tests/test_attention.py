@@ -12,7 +12,7 @@ from transformers.models.qwen3.modeling_qwen3 import (
 )
 from transformers.models.qwen3.modeling_qwen3 import repeat_kv as hf_repeat_kv
 
-from poten.attention import PotenAttention, apply_rope, repeat_kv
+from poten.attention import PotenAttention, apply_rope, masked_column_std, repeat_kv
 from poten.config import load
 from poten.mem_query import visibility_mask, window_ends
 
@@ -187,6 +187,110 @@ def test_tokens_are_causal(setup):
         x2[:, j] += 1.0
         changed = (attn(x2, cos, sin, h, visible)[0] - out).abs().amax(dim=(0, 2)) > 1e-6
         assert not changed[:j].any()
+
+
+# --- h-key soft norm ----------------------------------------------------------------------
+
+def gain_and_gamma(attn, gain=0.7, seed=3):
+    """A nonzero gain and a non-trivial frozen k_norm weight gamma (ones in a fresh Qwen3)."""
+    g = torch.Generator().manual_seed(seed)
+    with torch.no_grad():
+        attn.h_key_gain.fill_(gain)
+        attn.base.k_norm.weight.copy_(torch.rand(16, generator=g) * 2 + 0.1)
+    return attn.base.k_norm.weight.detach()
+
+
+@torch.no_grad()
+def test_h_keys_follow_the_soft_norm(setup):
+    base, *_ = setup
+    attn = poten(base, h_key_eps=0.5)
+    gamma = gain_and_gamma(attn)
+    h, _ = memory_inputs()
+    x = (h @ attn.Wk_h.T).view(2, 2, 2, 16)                      # (B, n_kept, H_kv, hd)
+    expected = 0.7 * gamma * x / torch.sqrt(x.pow(2).mean(-1, keepdim=True) + 0.5)
+    torch.testing.assert_close(attn.h_keys(h), expected)
+    K, _ = attn.sink_h_rows(h, 2, torch.float32)
+    torch.testing.assert_close(K[:, :, 2:], expected.transpose(1, 2))
+
+
+@torch.no_grad()
+def test_h_keys_are_zero_at_init_whatever_h(setup):
+    base, *_ = setup
+    attn = poten(base)
+    h, _ = memory_inputs()
+    assert attn.h_key_gain.item() == 0.0
+    assert (attn.h_keys(h * 1e6) == 0).all()                    # every h score is exactly b
+
+
+@torch.no_grad()
+def test_h_keys_bounded_for_large_h_and_linear_near_zero(setup):
+    base, *_ = setup
+    attn = poten(base)                                          # eps = 1
+    gamma = gain_and_gamma(attn)
+    h, _ = memory_inputs()
+    bound = 0.7 * math.sqrt(16) * gamma.abs().max()
+    for scale in (1.0, 1e3, 1e6):
+        assert (attn.h_keys(h * scale).norm(dim=-1) <= bound * (1 + 1e-5)).all()
+    # Large h: the key saturates at s * gamma * x / rms(x), whatever the scale.
+    x = (h @ attn.Wk_h.T).view(2, 2, 2, 16)
+    limit = 0.7 * gamma * x / x.pow(2).mean(-1, keepdim=True).sqrt()
+    torch.testing.assert_close(attn.h_keys(h * 1e6), limit, rtol=1e-5, atol=1e-6)
+    # Near h = 0 the norm is the identity up to 1/sqrt(eps): K_h ~ s * gamma * x / sqrt(eps).
+    tiny = h * 1e-4
+    x = (tiny @ attn.Wk_h.T).view(2, 2, 2, 16)
+    torch.testing.assert_close(attn.h_keys(tiny), 0.7 * gamma * x, rtol=1e-4, atol=0)
+
+
+def test_h_key_gradient_near_zero_is_bounded(setup):
+    base, *_ = setup
+    attn = poten(base, h_key_eps=0.25)
+    gamma = gain_and_gamma(attn)
+    # d K_h / d x at x = 0 is diag(s * gamma / sqrt(eps)); check it through a direction in h.
+    h = torch.zeros(1, 1, D_K, requires_grad=True)
+    K = attn.h_keys(h).flatten()
+    jac = torch.stack([torch.autograd.grad(K[i], h, retain_graph=True)[0].flatten() for i in range(K.numel())])
+    expected = (0.7 * gamma / 0.5).repeat(2)[:, None] * attn.Wk_h.detach()
+    torch.testing.assert_close(jac, expected)
+
+
+def test_h_key_gain_starts_learning_first(setup):
+    base, x, cos, sin = setup
+    attn = poten(base)
+    h, visible = memory_inputs()
+    with torch.no_grad():
+        attn.Wv_h.normal_()                                     # values give the h rows a gradient
+    out, _ = attn(x, cos, sin, h, visible)
+    out.square().sum().backward()
+    assert attn.h_key_gain.grad.abs() > 0                       # s moves first ...
+    assert attn.Wk_h.grad.abs().sum() == 0                      # ... Wk_h only once s != 0
+
+
+@torch.no_grad()
+def test_masked_column_std():
+    scores = torch.tensor([[1.0, 5.0], [3.0, 7.0], [5.0, 0.0]])  # (T = 3, n = 2)
+    visible = torch.tensor([[True, False], [True, True], [True, True]])
+    # Column 0: std of {1, 3, 5} = 2; column 1: std of {7, 0} = 7 / sqrt(2).
+    torch.testing.assert_close(masked_column_std(scores, visible), torch.tensor((2 + 7 / math.sqrt(2)) / 2))
+    one_row = torch.tensor([[True, False], [False, False], [False, False]])
+    assert masked_column_std(scores, one_row) == 0              # no column has 2 visible rows
+
+
+@torch.no_grad()
+def test_h_key_stats(setup):
+    base, x, cos, sin = setup
+    attn = poten(base)
+    h, visible = memory_inputs()
+    _, mass = attn(x, cos, sin, h, visible)
+    assert mass["h_key_gain"] == 0 and mass["h_score_std"] == 0  # every h score is exactly b
+    gain_and_gamma(attn)
+    _, mass = attn(x, cos, sin, h, visible)
+    Q, _, _ = attn.base_qkv(x, cos, sin)
+    K_h = attn.h_keys(h).transpose(1, 2)
+    scores = Q @ repeat_kv(K_h, attn.n_rep).transpose(-1, -2) * attn.scaling
+    torch.testing.assert_close(mass["h_score_std"], masked_column_std(scores, visible))
+    assert mass["h_key_gain"].item() == pytest.approx(0.7) and mass["h_score_std"] > 0
+    _, plain = poten(base, memory=False)(x, cos, sin)
+    assert "h_key_gain" not in plain and "h_score_std" not in plain
 
 
 # --- Training and precision ------------------------------------------------------------

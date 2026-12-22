@@ -217,10 +217,12 @@ def diagnostic_grad_norms(model: PotenModel) -> dict[str, float]:
 
 # --- Validation ---------------------------------------------------------------------------
 
-def validate(model: PotenModel, tokens: Tensor, C: int) -> dict:
+def validate(model: PotenModel, tokens: Tensor, C: int, sources: list[str] | None = None) -> dict:
     """Eval forward (no outer graph) on fixed sequences (N, L), one sequence at a time.
 
-    Returns the mean loss, the loss per segment index, the relative gap to the segmented
+    sources: the source of each row (TokenSource.validation_sources), for "loss_by_source".
+
+    Returns the mean loss, the loss per source, the loss per segment index, the relative gap to the segmented
     base, the boundary-token loss, h and sink mass per layer, gate means (the injection
     gate g, the level gates g_l, and eta, theta, alpha of the write), the h keys
         h_keys        {"gain", "score_std"}: {memory layer: the h-key gain s, and the std of
@@ -244,7 +246,11 @@ def validate(model: PotenModel, tokens: Tensor, C: int) -> dict:
     starts = range(0, nll.shape[1], C)
     n_segments = math.ceil(tokens.shape[1] / C)
     level_drift = segment_means(masses, "level_drift", n_segments)   # {layer: [S x (L,)]}
-    return {"loss": nll.mean().item(),
+    by_source = {}
+    for name in dict.fromkeys(sources or []):
+        rows = [i for i, s in enumerate(sources) if s == name]
+        by_source[name] = nll[rows].mean().item()
+    return {"loss": nll.mean().item(), "loss_by_source": by_source,
             "segment_loss": [nll[:, s:s + C].mean().item() for s in starts],
             "gap": relative_gap(nll, ref_nll),
             "boundary": boundary_loss(nll, C),
@@ -364,6 +370,7 @@ def train(cfg: config.Config, run_dir: str | Path, resume: bool = False,
     optimizer, scheduler = build_optimizer(model, cfg.train)
     step = load_checkpoint(paths, model, optimizer, scheduler, source, cfg) if resume else 0
     val_tokens = source.validation(cfg.train.val_sequences).to(model_device(model))
+    val_sources = source.validation_sources(cfg.train.val_sequences)
 
     stop = []
     previous = {sig: signal.signal(sig, lambda signum, frame: stop.append(signum))
@@ -385,7 +392,7 @@ def train(cfg: config.Config, run_dir: str | Path, resume: bool = False,
                       "peak_memory_gb": torch.cuda.max_memory_allocated() / 1e9 if cuda else None,
                       **record}
             if step % cfg.train.eval_every == 0 or step == cfg.train.steps:
-                record["val"] = validate(model, val_tokens, cfg.segment.C)
+                record["val"] = validate(model, val_tokens, cfg.segment.C, val_sources)
             with open(paths.log, "a", encoding="utf-8") as f:
                 f.write(json.dumps(record) + "\n")
             print(f"step {step}: loss {record['loss']:.4f}, grad norm {record['grad_norm']:.3f}, "
