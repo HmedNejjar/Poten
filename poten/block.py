@@ -33,7 +33,7 @@ from .attention import PotenAttention
 from .cms import CMS, CMSState, Discrepancy, rms_normalize
 from .gates import WriteGates
 from .mem_query import MemoryQuery
-from .memory import MemoryState, build_memory, write
+from .memory import MemoryState, build_memory, compiled_write, write
 
 
 @dataclass
@@ -56,6 +56,8 @@ class PotenLayer(nn.Module):
                 raise ValueError("memory.d_k must be set")
             self.pool_input = cfg.memory_query.pool_input
             self.chunk_size = cfg.memory.chunk_size
+            # memory.compile: torch.compile the write (CUDA only; the evals turn it on).
+            self.write = compiled_write() if cfg.memory.compile and torch.cuda.is_available() else write
             self.query = MemoryQuery(d, d_k, cfg.segment, cfg.memory_query)
             self.memory = build_memory(cfg.memory)
             self.gates = WriteGates(d, cfg.memory.gates)
@@ -117,7 +119,7 @@ class PotenLayer(nn.Module):
             attn32 = attn_norm.float()
             k, v = attn32 @ self.Wk_w.T, attn32 @ self.Wv_w.T          # (B, T, d_k)
             eta, theta, alpha = self.gates(attn32)
-            memory = write(state.memory, k, v, eta, theta, alpha, self.chunk_size)
+            memory = self.write(state.memory, k, v, eta, theta, alpha, self.chunk_size)
             mass.update(eta=eta.mean().detach(), theta=theta.mean().detach(), alpha=alpha.mean().detach())
             mass.update(self.memory_stats(state.memory, memory, k, v))
 

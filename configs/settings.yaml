@@ -17,6 +17,7 @@ memory:
   layers: {every: 4, start: 3}   # 0-indexed
   momentum_reset: true           # U resets each segment
   chunk_size: 16                 # tokens per chunk; 1 = exact per-token write
+  compile: false                 # torch.compile the write on CUDA; the evals turn it on (decided). Not for second-order training
   gates:                         # each maximum lies in (0, 1]
       eta_max: 0.5
       theta_max: 1.0
@@ -57,6 +58,9 @@ data:
   name: fineweb_arxiv # FineWeb-Edu + arXiv papers, 50/50 (decided); random = stand-in for loop tests
   dir: null           # folder written by scripts/prepare_data.py (set on the server)
   paper_cutoff: null  # YYYY-MM-DD: papers created on or after it are validation (open: from the date distribution)
+
+eval:
+  step0_b: [-3.0, -5.0, -8.0]   # initial b = b_sink reported by eval_step0 (decided)
 
 model:
   name: null          # set by configs/imported_models/*.yaml

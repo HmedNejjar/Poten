@@ -85,6 +85,17 @@ def build_memory(cfg: Memory) -> MLPMemory:
 
 # --- Write function --------------------------
 
+_compiled_write = None
+
+
+def compiled_write():
+    """write under torch.compile, built once and shared by every memory layer. For eval
+    only: compiled code cannot be differentiated twice, so training runs write eagerly."""
+    global _compiled_write
+    if _compiled_write is None:
+        _compiled_write = torch.compile(write)
+    return _compiled_write
+
 def _per_sequence(x: Tensor, like: Tensor) -> Tensor:
     """Reshape a per-sequence scalar (B,) to broadcast against a (B, ...) tensor."""
     return x.view(-1, *[1] * (like.dim() - 1))

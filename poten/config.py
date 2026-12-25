@@ -50,6 +50,7 @@ class Memory:
     layers: Layers
     momentum_reset: bool
     chunk_size: int
+    compile: bool
     gates: Gates
 
 
@@ -95,6 +96,11 @@ class Data:
 
 
 @dataclass(frozen=True)
+class Eval:
+    step0_b: tuple[float, ...]
+
+
+@dataclass(frozen=True)
 class Model:
     name: Optional[str]
     dtype: Optional[str]
@@ -109,6 +115,7 @@ class Config:
     cms: CMS
     train: Train
     data: Data
+    eval: Eval
     model: Model
 
 
@@ -126,6 +133,11 @@ def _convert(kind, value, path: str):
     """Check `value` against the annotated type and return it in that type."""
     if is_dataclass(kind):
         return _build(kind, value, path)
+    if get_origin(kind) is tuple:  # tuple[X, ...] from a YAML list
+        if not isinstance(value, (list, tuple)):
+            raise ValueError(f"{path}: expected a list, got {value!r}")
+        item = get_args(kind)[0]
+        return tuple(_convert(item, v, f"{path}[{i}]") for i, v in enumerate(value))
     if get_origin(kind) is not None:  # Optional[X]
         if value is None:
             return None
@@ -196,6 +208,8 @@ def _validate(cfg: Config) -> None:
     check(cfg.train.seq_len >= 2, "train.seq_len must be at least 2")
     for name in ("batch_size", "grad_accum", "bptt_segments", "steps", "save_every", "eval_every", "val_sequences"):
         check(getattr(cfg.train, name) >= 1, f"train.{name} must be at least 1")
+    check(len(cfg.eval.step0_b) >= 1 and all(b < 0 for b in cfg.eval.step0_b),
+          "eval.step0_b must be a non-empty list of negative values")
     check(cfg.data.name in DATA_NAMES, f"data.name must be one of {DATA_NAMES}")
     if cfg.data.paper_cutoff is not None:
         try:
@@ -218,6 +232,16 @@ def _override(item: str) -> dict:
     for part in reversed(key.split(".")):
         value = {part: value}
     return value
+
+
+def from_dict(data: dict, overrides: tuple = ()) -> Config:
+    """A config from a full dict (e.g. dataclasses.asdict of a saved one), with key=value
+    overrides applied, then validated."""
+    for item in overrides:
+        data = _merge(data, _override(item))
+    cfg = _build(Config, data)
+    _validate(cfg)
+    return cfg
 
 
 def load(model: str, exp: Optional[str] = None, overrides: tuple = ()) -> Config:
