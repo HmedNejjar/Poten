@@ -9,7 +9,12 @@ Sources (files are read in name order and downloaded to the Hugging Face cache):
 
 For each source, reading files until both splits are full:
     1. split: FineWeb-Edu documents whose id hashes (SHA-1) to 0 mod 1000, and papers whose
-       `created` date is on or after --paper-cutoff, are validation; the rest are training;
+       `created` date is on or after --paper-cutoff, are validation; the rest are training.
+       Papers (P5): the files are in arXiv-id order, so roughly by date, and the first long
+       papers would all be old. A pre-cutoff paper is a training candidate only when its id
+       hashes to less than PAPER_TRAIN_MOD mod 1000 (about 5%, spread over every file and
+       year); every long candidate is kept, and --train-per-source of them are taken at the
+       end by a shuffle seeded from --seed (default train.seed). Papers are read to the end;
     2. skip documents with fewer than --min-bytes-per-token * seq_len UTF-8 bytes. At 1 (the
        default) this drops only documents that cannot reach seq_len tokens, since a byte-level
        BPE token covers at least one byte (assumed for Qwen3's tokenizer, unverified); a larger
@@ -48,6 +53,7 @@ SOURCES = {
     "arxiv_papers": {"repo": "common-pile/arxiv_papers", "pattern": "*_arxiv-papers.jsonl.gz"},
 }
 VAL_HASH_MOD = 1000
+PAPER_TRAIN_MOD = 50        # a pre-cutoff paper is a training candidate when id_hash < this (P5)
 TOKENIZE_BATCH = 256
 
 
@@ -84,42 +90,74 @@ def paper_date(created) -> str | None:
     return text
 
 
+def id_hash(doc_id: str) -> int:
+    """SHA-1 of the id, mod VAL_HASH_MOD."""
+    return int(hashlib.sha1(doc_id.encode("utf-8")).hexdigest(), 16) % VAL_HASH_MOD
+
+
 def is_validation(source: str, doc: dict, paper_cutoff: str | None) -> bool:
     if source == "fineweb_edu":
-        return int(hashlib.sha1(doc["id"].encode("utf-8")).hexdigest(), 16) % VAL_HASH_MOD == 0
+        return id_hash(doc["id"]) == 0
     if paper_cutoff is None:
         raise ValueError("arxiv_papers needs --paper-cutoff")
     return paper_date(doc["created"]) >= paper_cutoff
+
+
+def is_training_candidate(source: str, doc: dict) -> bool:
+    """Every FineWeb-Edu training document; papers by id hash only (P5)."""
+    return source != "arxiv_papers" or id_hash(doc["id"]) < PAPER_TRAIN_MOD
 
 
 # --- Collecting sequences -----------------------------------------------------------------------
 
 @dataclass
 class Split:
-    """Sequences of one split: first chunks (one per document) plus a reserve of later chunks."""
+    """Sequences of one split: first chunks (one per document) plus a reserve of later chunks.
+
+    sample_seed None: keep the first `target` documents in reading order. Otherwise (P5) the
+    split is never full: every document is kept, and `target` of them are taken at the end
+    by a shuffle seeded from sample_seed. The reserve is capped at `target` either way, so
+    with sampling it holds the earliest documents' later chunks.
+    """
     target: int
+    sample_seed: int | None = None
     first: list = field(default_factory=list)
+    months: list = field(default_factory=list)       # YYYY-MM (or None) of each first chunk
     reserve: list = field(default_factory=list)
 
     @property
     def full(self) -> bool:
-        return len(self.first) >= self.target
+        return self.sample_seed is None and len(self.first) >= self.target
 
-    def add(self, ids: list[int], seq_len: int, max_chunks: int) -> None:
+    def add(self, ids: list[int], seq_len: int, max_chunks: int, month: str | None = None) -> None:
         n = min(len(ids) // seq_len, max_chunks)
         if self.full or n == 0:
             return
         self.first.append(np.asarray(ids[:seq_len], dtype=np.uint32))
+        self.months.append(month)
         for c in range(1, n):
             if len(self.reserve) >= self.target:
                 break
             self.reserve.append(np.asarray(ids[c * seq_len:(c + 1) * seq_len], dtype=np.uint32))
 
+    def chosen(self) -> list[int]:
+        """Indices into `first` of the documents used, in reading order."""
+        if self.sample_seed is None or len(self.first) <= self.target:
+            return list(range(min(len(self.first), self.target)))
+        order = np.random.default_rng(self.sample_seed).permutation(len(self.first))
+        return sorted(order[:self.target].tolist())
+
     def sequences(self) -> tuple[np.ndarray, int]:
         """(n, seq_len) uint32 and how many came from the reserve."""
-        extra = self.reserve[:max(0, self.target - len(self.first))]
-        rows = self.first[:self.target] + extra
+        chosen = self.chosen()
+        extra = self.reserve[:max(0, self.target - len(chosen))]
+        rows = [self.first[i] for i in chosen] + extra
         return np.stack(rows) if rows else np.zeros((0, 0), np.uint32), len(extra)
+
+    def chosen_years(self) -> dict[str, int]:
+        """How many of the documents used come from each `created` year ("none" if undated)."""
+        years = collections.Counter((self.months[i] or "none")[:4] for i in self.chosen())
+        return dict(sorted(years.items()))
 
 
 @dataclass
@@ -137,7 +175,8 @@ def collect(source: str, paths: Iterable[str | Path], tokenize: Callable[[list[s
             splits: dict[str, Split], seq_len: int, max_chunks: int, min_bytes: int,
             paper_cutoff: str | None, read_all: bool = False) -> Stats:
     """Read documents in file order into `splits` ({"train", "val"} or {"all"} when inspecting)
-    until every split is full (or, with read_all, to the end, for the date counts)."""
+    until every split is full (or, with read_all, to the end, for the date counts). Training
+    papers that are not candidates (is_training_candidate) are skipped before tokenising."""
     stats = Stats()
     pending: list[tuple[str, str, str | None]] = []
 
@@ -152,7 +191,7 @@ def collect(source: str, paths: Iterable[str | Path], tokenize: Callable[[list[s
                 stats.chunks += n
                 if month:
                     stats.long_dates[month] += 1
-            splits[name].add(ids, seq_len, max_chunks)
+            splits[name].add(ids, seq_len, max_chunks, month)
         pending.clear()
 
     for path in paths:
@@ -167,6 +206,8 @@ def collect(source: str, paths: Iterable[str | Path], tokenize: Callable[[list[s
                 name = "all"
             else:
                 name = "val" if is_validation(source, doc, paper_cutoff) else "train"
+                if name == "train" and not is_training_candidate(source, doc):
+                    continue
             if splits[name].full or len(doc["text"].encode("utf-8")) < min_bytes:
                 continue
             pending.append((name, doc["text"], month))
@@ -237,6 +278,8 @@ def main() -> None:
     parser.add_argument("--min-bytes-per-token", type=float, default=1.0,
                         help="skip documents with fewer than this * seq_len bytes before tokenising")
     parser.add_argument("--paper-cutoff", default=None, help="YYYY-MM-DD; required unless --inspect")
+    parser.add_argument("--seed", type=int, default=None,
+                        help="seed of the papers' training pick (P5); default train.seed of --model")
     parser.add_argument("--sources", nargs="+", default=list(SOURCES), choices=list(SOURCES))
     parser.add_argument("--inspect", action="store_true", help="print counts and dates, write nothing")
     args = parser.parse_args()
@@ -248,7 +291,9 @@ def main() -> None:
 
     from transformers import AutoTokenizer
     from poten import config
-    name = config.load(args.model).model.name
+    cfg = config.load(args.model)
+    name = cfg.model.name
+    seed = cfg.train.seed if args.seed is None else args.seed
     tokenizer = AutoTokenizer.from_pretrained(name)
     if len(tokenizer) >= 2 ** 32:
         raise ValueError("vocabulary does not fit in uint32")
@@ -273,10 +318,17 @@ def main() -> None:
                 print_dates(stats)
             continue
 
-        splits = {"train": Split(args.train_per_source), "val": Split(args.val_per_source)}
+        papers = source == "arxiv_papers"
+        splits = {"train": Split(args.train_per_source, sample_seed=seed if papers else None),
+                  "val": Split(args.val_per_source)}
         stats = collect(source, downloaded(spec["repo"], files), tokenize, splits, args.seq_len,
                         args.max_chunks, min_bytes, args.paper_cutoff)
         print_stats(source, stats, args.seq_len)
+        train_years = splits["train"].chosen_years() if papers else None
+        if papers:
+            print(f"  training candidates (id hash < {PAPER_TRAIN_MOD} of {VAL_HASH_MOD}): "
+                  f"{len(splits['train'].first)} long, {len(splits['train'].chosen())} taken (seed {seed})")
+            print("  training papers by year: " + ", ".join(f"{y}: {n}" for y, n in train_years.items()))
         folder = Path(args.out) / source
         folder.mkdir(parents=True, exist_ok=True)
         counts = {}
@@ -292,7 +344,11 @@ def main() -> None:
             "dtype": "uint32", "counts": counts, "files": [Path(f).name for f in stats.files],
             "validation_rule": (f"sha1(id) % {VAL_HASH_MOD} == 0" if source == "fineweb_edu"
                                 else f"created >= {args.paper_cutoff}"),
-            "paper_cutoff": args.paper_cutoff if source == "arxiv_papers" else None,
+            "paper_cutoff": args.paper_cutoff if papers else None,
+            "train_rule": (f"sha1(id) % {VAL_HASH_MOD} < {PAPER_TRAIN_MOD}, then {args.train_per_source} "
+                           f"by a shuffle seeded from {seed}" if papers else "first in file order"),
+            "train_candidates_long": len(splits["train"].first) if papers else None,
+            "train_years": train_years, "seed": seed if papers else None,
             "max_chunks": args.max_chunks, "min_bytes_per_token": args.min_bytes_per_token,
             "documents_read": stats.documents, "documents_long": stats.long,
         }

@@ -57,7 +57,7 @@ train:
 data:
   name: fineweb_arxiv # FineWeb-Edu + arXiv papers, 50/50 (decided); random = stand-in for loop tests
   dir: null           # folder written by scripts/prepare_data.py (set on the server)
-  paper_cutoff: null  # YYYY-MM-DD: papers created on or after it are validation (open: from the date distribution)
+  paper_cutoff: 2024-07-01  # papers created on or after it are validation (decided; the papers end in July 2024)
 
 eval:
   step0_b: [-3.0, -5.0, -8.0]   # initial b = b_sink reported by eval_step0 (decided)

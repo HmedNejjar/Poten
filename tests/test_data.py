@@ -51,8 +51,17 @@ def words(start, n):
     return " ".join(f"w{start + i}" for i in range(n))
 
 
+def id_pool(prefix, keep):
+    """Ids f"{prefix}-{n}" whose SHA-1 mod 1000 satisfies keep."""
+    return iter(i for i in (f"{prefix}-{n}" for n in range(10**7))
+                if keep(int(hashlib.sha1(i.encode()).hexdigest(), 16) % 1000))
+
+
 def write_fake_sources(folder: Path, seed=0):
     """Two FineWeb-Edu parquet files and three paper files (2010-2012, 2015-2017, 2020-2022).
+
+    Every 2nd paper gets an id that the P5 rule makes a training candidate (hash < 50), the
+    others an id that it does not.
 
     Document lengths (in words = tokens) are drawn from {3, 8, 15, 30, 60} with SEQ = 12, so
     some are too short, some give one sequence and some several. Each document's tokens start
@@ -61,8 +70,9 @@ def write_fake_sources(folder: Path, seed=0):
     rng = random.Random(seed)
     docs = {}
     # Every 20th FineWeb-Edu document gets an id that the hash rule holds out.
-    held_ids = iter(i for i in (f"held-{n}" for n in range(10**6))
-                    if int(hashlib.sha1(i.encode()).hexdigest(), 16) % 1000 == 0)
+    held_ids = id_pool("held", lambda h: h == 0)
+    candidate_ids = id_pool("cand", lambda h: h < 50)
+    other_ids = id_pool("other", lambda h: h >= 50)
     offset = 0
 
     def doc(n):
@@ -87,7 +97,8 @@ def write_fake_sources(folder: Path, seed=0):
         with gzip.open(path, "wt", encoding="utf-8") as g:
             for i in range(60):
                 created = f"{2010 + 5 * f + i // 20}-{1 + i % 12:02d}-15T10:00:00"
-                row = {"id": f"p{f}.{i}", "text": doc(rng.choice([3, 15, 30])), "created": created}
+                doc_id = next(candidate_ids) if i % 2 == 0 else next(other_ids)
+                row = {"id": doc_id, "text": doc(rng.choice([3, 15, 30])), "created": created}
                 g.write(json.dumps(row) + "\n")
                 docs[int(row["text"].split()[0][1:])] = ("arxiv_papers", row["id"], created[:10])
         papers.append(str(path))
@@ -121,7 +132,7 @@ def run_prepare(monkeypatch, *args):
 
 def test_data_config_keys():
     data = load("qwen3_4b").data
-    assert (data.name, data.dir, data.paper_cutoff) == ("fineweb_arxiv", None, None)
+    assert (data.name, data.dir, data.paper_cutoff) == ("fineweb_arxiv", None, "2024-07-01")
     # An unquoted date (read by YAML as a date) becomes a YYYY-MM-DD string.
     assert load("qwen3_4b", overrides=("data.paper_cutoff=2024-06-01",)).data.paper_cutoff == "2024-06-01"
     for bad in ("data.name=pg19", "data.paper_cutoff=June", "data.paper_cutoff=2024-02-30"):
@@ -178,6 +189,65 @@ def test_split_uses_later_chunks_only_when_short():
     assert len(capped.first) == 1 and len(capped.reserve) == 2
 
 
+def test_training_candidate_rule():
+    ids = [f"doc-{i}" for i in range(20000)]
+    chosen = [i for i in ids if prep.is_training_candidate("arxiv_papers", {"id": i})]
+    assert chosen == [i for i in ids if int(hashlib.sha1(i.encode()).hexdigest(), 16) % 1000 < 50]
+    assert 800 <= len(chosen) <= 1200                                      # about 5%
+    assert all(prep.is_training_candidate("fineweb_edu", {"id": i}) for i in ids[:100])
+
+
+def test_sampled_split_keeps_everything_and_picks_by_seed():
+    def filled(seed, n=10, target=4):
+        s = prep.Split(target, sample_seed=seed)
+        for d in range(n):
+            s.add(list(range(100 * d, 100 * d + 3)), 3, 1, month=f"{2000 + d}-01")
+        return s
+
+    s = filled(0)
+    assert not s.full and len(s.first) == 10                      # never full: all kept
+    chosen = s.chosen()
+    assert len(chosen) == 4 and chosen == sorted(chosen)
+    assert chosen == filled(0).chosen()                           # same seed, same pick
+    assert any(filled(k).chosen() != chosen for k in range(1, 6)) # another seed, another pick
+    rows, extra = s.sequences()
+    assert extra == 0 and [int(r[0]) // 100 for r in rows] == chosen
+    assert s.chosen_years() == {str(2000 + i): 1 for i in chosen}
+    few = filled(0, n=3)                                          # fewer than the target: all
+    assert few.chosen() == [0, 1, 2]
+    unsampled = prep.Split(4)
+    for d in range(10):
+        unsampled.add(list(range(3)), 3, 1)
+    assert unsampled.full and unsampled.chosen() == [0, 1, 2, 3]  # first in reading order
+
+
+def test_collect_tokenises_only_candidate_papers(fake):
+    _, files, docs, tokenizer = fake
+    splits = {"train": prep.Split(5, sample_seed=0), "val": prep.Split(2)}
+    stats = prep.collect("arxiv_papers", files["arxiv_papers"], tokenize_with(tokenizer), splits, SEQ, 4,
+                         min_bytes=SEQ, paper_cutoff="2020-06-01")
+    assert len(stats.files) == 3                                  # sampled train: read to the end
+    by_text = {int(t.split()[0][1:]): t for t in tokenizer.seen}
+    for first_token in by_text:
+        _, doc_id, created = docs[first_token]
+        assert created >= "2020-06-01" or prep.is_training_candidate("arxiv_papers", {"id": doc_id})
+    years = {docs[int(row[0])][2][:4] for row in splits["train"].first}
+    assert {y[:3] for y in years} >= {"201", "202"}               # candidates from every file
+    assert all(docs[int(row[0])][2] < "2020-06-01" for row in splits["train"].first)
+
+
+def test_prepare_seed_changes_the_paper_pick(fake, monkeypatch):
+    tmp_path, *_ = fake
+    picks = []
+    for seed in ("0", "0", "3"):
+        out = tmp_path / f"prepared-{len(picks)}"
+        run_prepare(monkeypatch, "--out", str(out), "--seq-len", str(SEQ), "--train-per-source", "10",
+                    "--val-per-source", "2", "--paper-cutoff", "2020-06-01", "--sources", "arxiv_papers",
+                    "--seed", seed)
+        picks.append(np.fromfile(out / "arxiv_papers" / "train.bin", dtype=np.uint32).tolist())
+    assert picks[0] == picks[1] and picks[0] != picks[2]
+
+
 def test_collect_filters_by_bytes_and_stops_when_full(fake):
     _, files, docs, tokenizer = fake
     splits = {"train": prep.Split(20), "val": prep.Split(2)}
@@ -229,7 +299,14 @@ def test_prepare_writes_files_and_meta(fake, monkeypatch):
                 held = (created >= "2020-06-01") if source == "arxiv_papers" else \
                     prep.is_validation(source, {"id": doc_id}, None)
                 assert held == (split == "val")
-    assert json.loads((out / "arxiv_papers" / "meta.json").read_text())["paper_cutoff"] == "2020-06-01"
+                if source == "arxiv_papers" and split == "train":
+                    assert prep.is_training_candidate(source, {"id": doc_id})
+    meta = json.loads((out / "arxiv_papers" / "meta.json").read_text())
+    assert meta["paper_cutoff"] == "2020-06-01" and meta["seed"] == 0          # train.seed
+    assert sum(meta["train_years"].values()) == 15 and meta["train_candidates_long"] > 15
+    assert meta["train_rule"].startswith("sha1(id) % 1000 < 50")
+    assert len(meta["files"]) == 3                                            # read to the end
+    assert json.loads((out / "fineweb_edu" / "meta.json").read_text())["train_rule"] == "first in file order"
 
 
 def test_prepare_inspect_writes_nothing(fake, monkeypatch, capsys):
