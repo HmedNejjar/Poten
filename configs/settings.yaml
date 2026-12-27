@@ -47,7 +47,7 @@ train:
   seq_len: 4608       # tokens per sequence (18 segments at C = 256); change with C and cms.C_0
   batch_size: 1
   grad_accum: 8       # sequences per optimiser step = batch_size * grad_accum
-  bptt_segments: 4    # K, placeholder until peak memory is measured on the A100
+  bptt_segments: 4    # K (decided: largest of 1, 2, 4, 8 that fits on the 80 GB A100)
   steps: 2000         # placeholder
   save_every: 200
   eval_every: 200

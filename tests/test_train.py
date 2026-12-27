@@ -13,6 +13,7 @@ from poten.config import load
 from poten.data import RandomTokens, build_source
 from poten.metrics import token_nll
 from poten.model import PotenModel
+from poten import train as train_module
 from poten.train import (backward_sequences, build_optimizer, cut, lr_factor, param_groups,
                          train, validate)
 from test_model import C, N_LAYERS, VOCAB, activate_memory_rows
@@ -185,7 +186,7 @@ def test_one_window_over_the_whole_sequence_equals_full_backprop():
     token_nll(model(toks)[0], toks).mean().backward()
     full = {n: p.grad.clone() for n, p in model.added_parameters().items() if p.grad is not None}
     model.zero_grad(set_to_none=True)
-    backward_sequences(model, toks, K=5, scale=1.0)
+    backward_sequences(model, toks, K=6, scale=1.0)          # K > 5 segments: one window
     windowed = {n: p.grad for n, p in model.added_parameters().items() if p.grad is not None}
     assert full.keys() == windowed.keys()
     for n in full:
@@ -196,6 +197,57 @@ def test_one_window_over_the_whole_sequence_equals_full_backprop():
     added = model.added_parameters()
     assert added["layers.3.memory.W1"].grad.abs().sum() > 0
     assert any((added[n].grad - full[n]).abs().max() > 1e-6 for n in full if added[n].grad is not None)
+
+
+def test_window_ends():
+    assert train_module.window_ends(18, 4) == [3, 7, 11, 15, 18]
+    assert train_module.window_ends(5, 1) == [1, 2, 3, 4, 5]
+    assert train_module.window_ends(5, 2) == [1, 3, 5]
+    assert train_module.window_ends(5, 5) == [4, 5]
+    assert train_module.window_ends(5, 6) == [5]
+    assert train_module.window_ends(1, 4) == [1]
+    with pytest.raises(ValueError):
+        train_module.window_ends(5, 0)
+    for n in range(1, 30):
+        for K in range(1, 10):
+            ends = train_module.window_ends(n, K)
+            sizes = [b - a for a, b in zip([0] + ends, ends)]
+            assert ends[-1] == n and all(1 <= size <= K for size in sizes)
+
+
+@pytest.mark.parametrize("K", [2, 4, 6, 8])
+def test_no_cut_falls_on_a_cms_update(K):
+    """CMS level l updates after segment s when s % (C_0 * 2^(l-1)) == 0; with an even K no
+    cut but the sequence's last falls there, so each update reaches the next segment's loss."""
+    cfg = load("qwen3_4b")
+    S = cfg.train.seq_len // cfg.segment.C                       # 18
+    periods = [cfg.cms.C_0 * 2 ** (l - 1) for l in range(1, cfg.cms.levels + 1)]
+    updates = {s for p in periods for s in range(p, S, p)}       # updates with a next segment
+    assert not updates & set(train_module.window_ends(S, K)[:-1])
+    if K == 4:                                                   # cuts after K, 2K, ... would
+        assert {4, 8, 12, 16} <= updates                         # all fall on updates
+
+
+def test_backward_sequences_cuts_at_window_ends(monkeypatch):
+    _, model = tiny()
+    seen, ran = [], [0]
+    forward_segment, real_cut = model.forward_segment, train_module.cut
+
+    def counting_forward(*args, **kwargs):
+        ran[0] += 1
+        return forward_segment(*args, **kwargs)
+
+    def recording_cut(m, states):
+        seen.append(ran[0])
+        return real_cut(m, states)
+
+    monkeypatch.setattr(model, "forward_segment", counting_forward)
+    monkeypatch.setattr(train_module, "cut", recording_cut)
+    backward_sequences(model, tokens(), 2, 1.0)                  # 5 segments
+    assert seen == [1, 3, 5]
+    seen.clear(); ran[0] = 0
+    backward_sequences(model, tokens(), 4, 1.0)
+    assert seen == [3, 5]
 
 
 def test_scale_multiplies_the_gradients():

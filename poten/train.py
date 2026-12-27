@@ -3,13 +3,18 @@
 One optimiser step accumulates grad_accum batches of (batch_size, seq_len) tokens:
 
     states = init_state(B)
-    for each window w of K = bptt_segments segments:
+    for each window w (window_ends: at most K = bptt_segments segments):
         for each segment s in w:
             logits_s, states = forward_segment(x_s, states)      incl. the CMS inner step
         loss_w = sum_{s in w} sum_i CE(logits_{s,i}, x_{s,i+1}) / (B (L - 1) grad_accum)
         loss_w.backward()                                        second order
         states = cut(states)
     clip ||grad|| <= 1;  AdamW step;  scheduler step;  zero grads
+
+Windows (P4): segments are numbered s = 1..S and a window ends after segment s when
+(s + 1) mod K = 0, and after the last one; with K = 4, S = 18: {1-3} {4-7} {8-11} {12-15}
+{16-18}. CMS updates come after even segments (multiples of C_0 = 2) and apply from s + 1;
+with an even K every cut is odd, so no update sits on a cut.
 
 The outer loss covers every position but the sequence's last; a window's last position
 predicts the next window's first token. cut keeps every value and frees the graph, but
@@ -146,9 +151,18 @@ def cut(model: PotenModel, states: list[LayerState]) -> list[LayerState]:
     return out
 
 
+def window_ends(n_segments: int, K: int) -> list[int]:
+    """The last segment (1-indexed) of each window: every s with (s + 1) % K == 0, and the
+    last segment. Each window has at most K segments; the first has K - 1 (K = 1: one each)."""
+    if K < 1:
+        raise ValueError("K must be at least 1")
+    ends = [s for s in range(1, n_segments) if (s + 1) % K == 0]
+    return ends + [n_segments] if n_segments else []
+
+
 def backward_sequences(model: PotenModel, tokens: Tensor, K: int, scale: float) -> dict:
-    """Forward one batch (B, L) in windows of K segments, backward each window's loss times
-    `scale`, cut between windows.
+    """Forward one batch (B, L) in the windows of window_ends (at most K segments each),
+    backward each window's loss times `scale`, cut between windows.
 
     Returns {"loss": mean outer CE over the batch's predictions (float),
              "segment_loss": mean CE per segment index (list of floats)}.
@@ -158,9 +172,10 @@ def backward_sequences(model: PotenModel, tokens: Tensor, K: int, scale: float) 
     starts = list(range(0, L, C))
     states = model.init_state(B)
     total, segment_loss = 0.0, []
-    for w in range(0, len(starts), K):
+    first = 0
+    for last in window_ends(len(starts), K):
         window_loss = 0.0
-        for s in starts[w:w + K]:
+        for s in starts[first:last]:
             seg = tokens[:, s:s + C]
             # The training segment, as in PotenModel.forward.
             states = model.segment_level_views(states)
@@ -175,6 +190,7 @@ def backward_sequences(model: PotenModel, tokens: Tensor, K: int, scale: float) 
         (window_loss * (scale / n_pred)).backward()
         total += window_loss.item()
         states = cut(model, states)
+        first = last
     return {"loss": total / n_pred, "segment_loss": segment_loss}
 
 
