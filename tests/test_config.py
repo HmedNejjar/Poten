@@ -13,7 +13,7 @@ def test_defaults_and_model():
     cfg = load("qwen3_4b")
     assert cfg.segment.C == 256
     assert cfg.segment.rho == 0.25
-    assert cfg.model.name == "Qwen/Qwen3-4B"  # model overrides settings
+    assert cfg.model.name == "Qwen/Qwen3-4B-Base"  # model overrides settings
     assert (cfg.memory.layers.every, cfg.memory.layers.start) == (4, 3)
 
 
@@ -21,7 +21,7 @@ def test_merge_order(tmp_path):
     exp = write(tmp_path, "model: {dtype: float32}\nsegment: {C: 128}\n")
     cfg = load("qwen3_4b", exp)
     assert cfg.model.dtype == "float32"  # exp overrides model
-    assert cfg.model.name == "Qwen/Qwen3-4B"  # sibling key survives the merge
+    assert cfg.model.name == "Qwen/Qwen3-4B-Base"  # sibling key survives the merge
     assert load("qwen3_4b", exp, ["segment.C=64"]).segment.C == 64  # CLI overrides exp
 
 

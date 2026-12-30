@@ -32,6 +32,7 @@ datasets/
 *.jsonl.gz
 CLAUDE.md
 plan.md
+record.md
 
 # --- Model weights and checkpoints ---
 checkpoints/
