@@ -220,34 +220,39 @@ def level_weights(states):
 
 
 def run_segments(model, toks, create_graph=False):
-    """The training loop by hand; returns the states after each segment."""
-    states, history = model.init_state(toks.shape[0]), []
+    """The training loop by hand; returns the states after each segment, and each layer's
+    level ratios S_l just before each inner step."""
+    states, history, ratios = model.init_state(toks.shape[0]), [], []
     for s in range(0, toks.shape[1], C):
         seg = toks[:, s:s + C]
         states = model.segment_level_views(states)
         logits, states, _ = model.forward_segment(seg, states)
+        ratios.append([st.cms.ratio for st in states])
         states = model.cms_inner_step(logits, seg, states, create_graph)
         history.append(states)
-    return history
+    return history, ratios
 
 
-def test_levels_update_exactly_on_schedule_and_by_less_than_lr():
+def test_levels_update_exactly_on_schedule_and_by_less_than_lr_over_ratio():
     model = tiny_model()
     activate_memory_rows(model)
     lr = model.layers[0].cms.inner_lr
-    history = run_segments(model, tokens(L=8 * C))
+    history, ratios = run_segments(model, tokens(L=8 * C))
     expected = {2: {1}, 4: {1, 2}, 6: {1}, 8: {1, 2, 3}}
     previous = model.init_state(2)
-    for s, states in enumerate(history, start=1):
-        for layer_before, layer_after in zip(previous, states):
+    for s, (states, ratio) in enumerate(zip(history, ratios), start=1):
+        for layer_before, layer_after, S in zip(previous, states, ratio):
             assert layer_after.cms.segment == s
             for l in (1, 2, 3):
                 old, new = layer_before.cms.levels[l - 1], layer_after.cms.levels[l - 1]
                 moved = torch.cat([(b - a).reshape(2, -1) for a, b in zip(old, new)], dim=1).norm(dim=1)
                 if l in expected.get(s, set()):
-                    assert (moved > 0).all() and (moved < lr).all()
+                    # ||Delta W_l|| = lr ||g|| / (||g|| S + 1) < lr / S
+                    assert (moved > 0).all() and (moved * S[l - 1] < lr).all()
+                    assert (layer_after.cms.ratio[l - 1] == 0).all()       # S_l resets
                 else:
                     assert (moved == 0).all()
+                    assert torch.equal(layer_after.cms.ratio[l - 1], S[l - 1])
         previous = states
 
 
@@ -264,6 +269,7 @@ def test_inner_step_matches_manual_autograd():
         states = model.segment_level_views(states)              # gradient of this segment only
         logits, states, _ = model.forward_segment(seg, states)
         grads.append(torch.autograd.grad(inner_loss(logits, seg), level_weights(states), retain_graph=True))
+        ratios = [st.cms.ratio for st in states]                # S_l over both segments
         states = model.cms_inner_step(logits, seg, states, create_graph=False)
     # After segment 2 only level 1 has updated, with the mean of the two segments' gradients.
     for k, st in enumerate(states):
@@ -271,7 +277,7 @@ def test_inner_step_matches_manual_autograd():
             idx = slice((k * L + l) * 3, (k * L + l) * 3 + 3)
             g_sum = tuple(a + b for a, b in zip(grads[0][idx], grads[1][idx]))
             if l == 0:
-                expected = normalized_step(tuple(initial[idx]), tuple(g / 2 for g in g_sum), lr)
+                expected = normalized_step(tuple(initial[idx]), tuple(g / 2 for g in g_sum), lr, ratios[k][l])
                 for x, y in zip(st.cms.levels[l], expected):
                     torch.testing.assert_close(x, y)
                 assert all((G == 0).all() for G in st.cms.grad_sum[l])

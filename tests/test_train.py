@@ -145,6 +145,7 @@ def test_cut_keeps_values_and_frees_the_graph():
     for st, new, layer in zip(states, after, model.layers):
         assert new.cms.segment == st.cms.segment
         pairs = list(zip(st.cms.levels, new.cms.levels)) + list(zip(st.cms.grad_sum, new.cms.grad_sum))
+        pairs.append((st.cms.ratio, new.cms.ratio))
         if st.memory is not None:
             pairs += [(st.memory.M_params, new.memory.M_params), (st.memory.U, new.memory.U)]
         for old_group, new_group in pairs:

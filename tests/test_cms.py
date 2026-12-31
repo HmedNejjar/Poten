@@ -4,8 +4,11 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from poten.cms import (CMS, CMSState, Discrepancy, InjectionGate, LevelGates, causal_mean,
-                       inner_loss, level_forward, level_period, normalized_step, rms_normalize)
+from dataclasses import replace
+
+from poten.cms import (CMS, CMSState, Discrepancy, InjectionGate, LevelGates, activation_ratio,
+                       causal_mean, inner_loss, level_forward, level_hidden, level_period,
+                       normalized_step, rms_normalize)
 from poten.config import load
 from poten.memory import MLPMemory
 
@@ -166,7 +169,7 @@ def test_level_gates_match_full_rank_formula():
 def test_cms_returns_h0_exactly_at_init():
     cms = CMS(D, cfg().cms)
     h_0 = randn(B, T, D, seed=1).bfloat16()
-    out = cms(randn(B, T, D, seed=2).bfloat16(), h_0, cms.init_state(B))
+    out, _ = cms(randn(B, T, D, seed=2).bfloat16(), h_0, cms.init_state(B), randn(B, T, D, seed=3))
     assert out.dtype == torch.float32
     assert torch.equal(out.to(torch.bfloat16), h_0)                    # W_down = 0
 
@@ -176,7 +179,8 @@ def test_cms_without_levels_is_h0():
     h_0 = randn(B, T, D, seed=1)
     state = cms.init_state(B)
     assert state.levels == ()
-    assert torch.equal(cms(randn(B, T, D, seed=2), h_0, state), h_0)
+    out, new = cms(randn(B, T, D, seed=2), h_0, state, randn(B, T, D, seed=3))
+    assert torch.equal(out, h_0) and new is state
 
 
 def test_cms_matches_formula_with_per_sequence_weights():
@@ -187,8 +191,8 @@ def test_cms_matches_formula_with_per_sequence_weights():
     state = CMSState(tuple(
         tuple(torch.randn(B, *p.shape, generator=g) * 0.3 for p in (wg, wu, wd))
         for wg, wu, wd in zip(cms.W_gate, cms.W_up, cms.W_down)))
-    n, h_0 = randn(B, T, D, seed=1), randn(B, T, D, seed=2)
-    out = cms(n, h_0, state)
+    n, h_0, x = randn(B, T, D, seed=1), randn(B, T, D, seed=2), randn(B, T, D, seed=3)
+    out, new = cms(n, h_0, state, x)
     for b in range(B):
         h = [h_0[b]] + [level_forward(tuple(p[b:b + 1] for p in params), n[b:b + 1])[0]
                         for params in state.levels]
@@ -197,6 +201,10 @@ def test_cms_matches_formula_with_per_sequence_weights():
         for l in range(3):
             ref = ref + torch.sigmoid(summary @ cms.gates.U[l].T + cms.gates.b[l]) * h[l + 1]
         torch.testing.assert_close(out[b], ref)
+    # S_l = max_i ||phi_l(n_i)|| / ||x_i|| per sequence.
+    for l, params in enumerate(state.levels):
+        phi = level_hidden(params, n)
+        torch.testing.assert_close(new.ratio[l], (phi.norm(dim=-1) / x.norm(dim=-1)).amax(dim=-1))
 
 
 def test_cms_is_per_token():
@@ -206,11 +214,11 @@ def test_cms_is_per_token():
             w.normal_(std=0.3)
     randomize(cms.gates, "U")
     state = cms.init_state(B)
-    n, h_0 = randn(B, T, D, seed=1), randn(B, T, D, seed=2)
-    out = cms(n, h_0, state)
+    n, h_0, x = randn(B, T, D, seed=1), randn(B, T, D, seed=2), randn(B, T, D, seed=3)
+    out, _ = cms(n, h_0, state, x)
     changed = n.clone()
     changed[:, 2] += 1.0
-    diff = (cms(changed, h_0, state) - out).abs().amax(dim=(0, 2))
+    diff = (cms(changed, h_0, state, x)[0] - out).abs().amax(dim=(0, 2))
     assert diff[2] > 0 and (diff[torch.arange(T) != 2] == 0).all()
 
 
@@ -227,7 +235,8 @@ def test_cms_init_state_is_a_view_of_the_initial_weights():
     for w in cms.W_down:
         with torch.no_grad():
             w.normal_(std=0.3)
-    cms(randn(B, T, D, seed=1), randn(B, T, D, seed=2), cms.init_state(B)).sum().backward()
+    out, _ = cms(randn(B, T, D, seed=1), randn(B, T, D, seed=2), cms.init_state(B), randn(B, T, D, seed=3))
+    out.sum().backward()
     assert all(p.grad is not None and p.grad.abs().sum() > 0 for p in cms.parameters())
 
 
@@ -279,21 +288,38 @@ def per_sequence_norm(tensors):
 def test_normalized_step_formula_and_bound():
     lr = 0.1
     params = level_params()
-    for scale in (1e-3, 1.0, 1e3):                          # small, medium and huge gradients
-        grad = tuple(g * scale for g in level_params(seed=10))
-        new = normalized_step(params, grad, lr)
-        norm = per_sequence_norm(grad)
-        for W, g, W_new in zip(params, grad, new):
-            torch.testing.assert_close(W_new, W - (lr / (norm + 1)).view(B, 1, 1) * g)
-        moved = per_sequence_norm([W_new - W for W, W_new in zip(params, new)])
-        assert (moved < lr).all()
+    for ratio in (torch.tensor([0.5, 4.0]), torch.tensor([1.0, 1.0])):
+        for scale in (1e-3, 1.0, 1e3):                      # small, medium and huge gradients
+            grad = tuple(g * scale for g in level_params(seed=10))
+            new = normalized_step(params, grad, lr, ratio)
+            norm = per_sequence_norm(grad)
+            for W, g, W_new in zip(params, grad, new):
+                torch.testing.assert_close(W_new, W - (lr / (norm * ratio + 1)).view(B, 1, 1) * g)
+            moved = per_sequence_norm([W_new - W for W, W_new in zip(params, new)])
+            assert (moved * ratio < lr).all()               # ||Delta W|| < lr / S
+
+
+def test_normalized_step_bounds_the_output_change_by_lr_times_the_residual():
+    lr = 0.1
+    W_gate, W_up, W_down = level_params()
+    n, x = randn(B, T, D, seed=20), randn(B, T, D, seed=21) * 0.1
+    params = (W_gate, W_up, W_down)
+    S = activation_ratio(level_hidden(params, n), x)
+    # A step on W_down only (where the bound is exact), with a huge gradient.
+    grad = (torch.zeros_like(W_gate), torch.zeros_like(W_up), randn(B, D, M, seed=22) * 1e3)
+    new = normalized_step(params, grad, lr, S)
+    change = (level_forward(new, n) - level_forward(params, n)).norm(dim=-1)   # (B, T)
+    assert (change <= lr * x.norm(dim=-1) * (1 + 1e-5)).all()
+    # The old step (S = 1) breaks the bound here: ||phi|| is much larger than ||x||.
+    old = normalized_step(params, grad, lr, torch.ones(B))
+    assert ((level_forward(old, n) - level_forward(params, n)).norm(dim=-1) > lr * x.norm(dim=-1)).any()
 
 
 def test_normalized_step_norm_is_per_sequence():
     lr = 0.1
-    params, grad = level_params(), level_params(seed=10)
+    params, grad, ratio = level_params(), level_params(seed=10), torch.tensor([2.0, 3.0])
     bigger = tuple(torch.cat([g[:1] * 100, g[1:]]) for g in grad)   # only sequence 0 changes
-    a, b = normalized_step(params, grad, lr), normalized_step(params, bigger, lr)
+    a, b = normalized_step(params, grad, lr, ratio), normalized_step(params, bigger, lr, ratio)
     for x, y in zip(a, b):
         torch.testing.assert_close(x[1:], y[1:])
 
@@ -302,7 +328,7 @@ def test_normalized_step_zero_gradient_is_finite_in_second_order():
     params = tuple(p.requires_grad_() for p in level_params())
     x = torch.ones((), requires_grad=True)
     grad = tuple(torch.zeros_like(p) * x for p in params)   # exactly zero, but part of a graph
-    new = normalized_step(params, grad, 0.1)
+    new = normalized_step(params, grad, 0.1, torch.full((B,), 2.0))
     for W, W_new in zip(params, new):
         torch.testing.assert_close(W_new, W)
     sum(w.sum() for w in new).backward()
@@ -312,10 +338,14 @@ def test_normalized_step_zero_gradient_is_finite_in_second_order():
 def test_inner_update_schedule_mean_and_reset():
     cms = CMS(D, cfg(**{"cms.C_0": 2, "cms.inner_lr": 0.1}).cms)
     state = cms.init_state(B)
+    state = replace(state, ratio=tuple(torch.zeros(B) for _ in state.levels))
     grads = tuple(tuple(torch.ones_like(W) for W in params) for params in state.levels)
     expected = {2: {1}, 4: {1, 2}, 6: {1}, 8: {1, 2, 3}}
     since = [0, 0, 0]                                       # segments since each level's update
+    g = torch.Generator().manual_seed(5)
     for s in range(1, 9):
+        # What forward does: S_l <- max(S_l, this segment's ratio).
+        state = replace(state, ratio=tuple(torch.maximum(r, torch.rand(B, generator=g) * 3) for r in state.ratio))
         before = state
         state = cms.inner_update(state, grads)
         assert state.segment == s
@@ -323,11 +353,37 @@ def test_inner_update_schedule_mean_and_reset():
             since[l - 1] += 1
             old, new, G = before.levels[l - 1], state.levels[l - 1], state.grad_sum[l - 1]
             if l in expected.get(s, set()):
-                # Mean of identical gradients = one gradient; then G_l resets to zero.
-                for x, y in zip(normalized_step(old, grads[l - 1], 0.1), new):
+                # Mean of identical gradients = one gradient, with S_l; then G_l, S_l reset.
+                for x, y in zip(normalized_step(old, grads[l - 1], 0.1, before.ratio[l - 1]), new):
                     torch.testing.assert_close(y, x)
                 assert all((g == 0).all() for g in G)
+                assert (state.ratio[l - 1] == 0).all()
                 since[l - 1] = 0
             else:
                 assert all(x is y for x, y in zip(old, new))
                 assert all((g == since[l - 1]).all() for g in G)
+                assert torch.equal(state.ratio[l - 1], before.ratio[l - 1])
+
+
+def test_inner_update_needs_the_ratio():
+    cms = CMS(D, cfg().cms)
+    state = cms.init_state(B)
+    grads = tuple(tuple(torch.ones_like(W) for W in params) for params in state.levels)
+    with pytest.raises(ValueError):
+        cms.inner_update(state, grads)
+
+
+def test_forward_keeps_the_running_max_of_the_ratio():
+    cms = CMS(D, cfg().cms)
+    state = cms.init_state(B)
+    assert state.ratio is None
+    n1, n2 = randn(B, T, D, seed=1), randn(B, T, D, seed=2) * 3
+    x1, x2 = randn(B, T, D, seed=3), randn(B, T, D, seed=4)
+    _, s1 = cms(n1, randn(B, T, D, seed=5), state, x1)
+    _, s2 = cms(n2, randn(B, T, D, seed=6), s1, x2)
+    for l, params in enumerate(state.levels):
+        r1 = activation_ratio(level_hidden(params, n1), x1)
+        r2 = activation_ratio(level_hidden(params, n2), x2)
+        torch.testing.assert_close(s1.ratio[l], r1)
+        torch.testing.assert_close(s2.ratio[l], torch.maximum(r1, r2))
+        assert not s2.ratio[l].requires_grad

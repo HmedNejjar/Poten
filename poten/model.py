@@ -147,7 +147,8 @@ class PotenModel(nn.Module):
             memory = None
             if st.memory is not None:
                 memory = MemoryState(tuple(t.detach() for t in st.memory.M_params), tuple(t.detach() for t in st.memory.U))
-            out.append(LayerState(memory, CMSState(detach(st.cms.levels), detach(st.cms.grad_sum), st.cms.segment)))
+            ratio = None if st.cms.ratio is None else tuple(r.detach() for r in st.cms.ratio)
+            out.append(LayerState(memory, CMSState(detach(st.cms.levels), detach(st.cms.grad_sum), st.cms.segment, ratio)))
         return out
 
     def forward(self, tokens: Tensor, states: list[LayerState] | None = None) -> tuple[Tensor, list[LayerState], list[list[dict]]]:

@@ -21,19 +21,25 @@ Every layer:
 
 Inner step, after segment s (1-indexed) has run through all layers:
 
+    S_l     = max(S_l, max_i ||phi_l(n_i)|| / ||x_i||)   in the forward; x = the layer input,
+              phi_l(n) = silu(W_gate,l n) * W_up,l n     detached
     L_s     = mean_{i=0..T-2} CE(logits_i, token_{i+1}), summed over the batch
     G_l    += grad_{W_l} L_s                       every layer and level
     if s mod P_l == 0,  P_l = C_0 * 2^(l-1):
         g_l  = G_l / n_l                           mean over the segments since the last update
-        W_l <- W_l - lr * g_l / (||g_l|| + 1)      norm over the level's 3 matrices, per sequence
-        G_l <- 0
+        W_l <- W_l - lr * g_l / (||g_l|| S_l + 1)  norm over the level's 3 matrices, per sequence
+        G_l, S_l <- 0
+
+Since ||Delta h_l,i|| <= ||Delta W_l|| ||phi_l(n_i)|| and ||Delta W_l|| <= lr / S_l, one update
+moves the residual by at most lr * ||x_i|| at every token seen since the level's last update
+(exact for W_down, first order for W_gate and W_up).
 
 Added parameters and per-sequence state are float32. State is passed in and returned,
 never stored in the module.
 """
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import torch
 import torch.nn.functional as F
@@ -43,6 +49,7 @@ from . import config
 from .memory import MemoryState, MLPMemory
 
 Params = tuple[Tensor, ...]
+RATIO_EPS = 1e-6        # floor on ||x_i|| in the activation ratio S_l
 
 
 @dataclass
@@ -53,10 +60,13 @@ class CMSState:
     grad_sum: per level, the summed inner gradients G_l since its last update, same shapes
               as `levels`; None before the first accumulation
     segment:  segments seen so far in this sequence (s after segment s)
+    ratio:    per level, S_l: (B,) running max over tokens of ||phi_l(n_i)|| / ||x_i|| since
+              its last update, detached; None before the first forward
     """
     levels: tuple[Params, ...]
     grad_sum: tuple[Params, ...] | None = None
     segment: int = 0
+    ratio: tuple[Tensor, ...] | None = None
 
 
 # --- Plain functions ----------------------------------------------------------------
@@ -72,15 +82,25 @@ def rms_normalize(x: Tensor, eps: float = 1e-6) -> Tensor:
     return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + eps)
 
 
+def level_hidden(params: Params, n: Tensor) -> Tensor:
+    """phi(n) = silu(W_gate n) * (W_up n), the level's hidden activation: (B, T, d) -> (B, T, m)."""
+    W_gate, W_up, _ = params
+    return F.silu(n @ W_gate.transpose(-1, -2)) * (n @ W_up.transpose(-1, -2))
+
+
 def level_forward(params: Params, n: Tensor) -> Tensor:
     """One SwiGLU level with per-sequence weights.
 
     params: W_gate (B, m, d), W_up (B, m, d), W_down (B, d, m); n: (B, T, d) -> (B, T, d).
     """
-    W_gate, W_up, W_down = params
-    gate = n @ W_gate.transpose(-1, -2)                 # (B, T, m)
-    up = n @ W_up.transpose(-1, -2)                     # (B, T, m)
-    return (F.silu(gate) * up) @ W_down.transpose(-1, -2)
+    return level_hidden(params, n) @ params[2].transpose(-1, -2)
+
+
+def activation_ratio(hidden: Tensor, residual: Tensor) -> Tensor:
+    """max_i ||phi_i|| / ||x_i|| per sequence, detached: hidden (B, T, m), residual (B, T, d) -> (B,)."""
+    with torch.no_grad():
+        x_norm = residual.float().norm(dim=-1).clamp_min(RATIO_EPS)
+        return (hidden.norm(dim=-1) / x_norm).amax(dim=-1)
 
 
 # --- Inner step helpers (step 6b) ---------------------------------------------------
@@ -107,16 +127,16 @@ def level_period(l: int, C_0: int) -> int:
     return C_0 * 2 ** (l - 1)
 
 
-def normalized_step(params: Params, grad: Params, lr: float) -> Params:
-    """W - lr * g / (||g|| + 1) for one level, each tensor (B, ...).
+def normalized_step(params: Params, grad: Params, lr: float, ratio: Tensor) -> Params:
+    """W - lr * g / (||g|| S + 1) for one level, each tensor (B, ...).
 
-    ||g|| is per sequence, over all three matrices of the level.
+    ||g|| is per sequence, over all three matrices of the level; ratio = S, (B,), detached.
     """
     B = grad[0].shape[0]
     # 1. Per-sequence norm over the whole level. vector_norm's backward is 0 at a zero
     #    gradient (sqrt of a sum of squares would give NaN in the second-order backward).
     norm = torch.linalg.vector_norm(torch.cat([g.reshape(B, -1) for g in grad], dim=1), dim=1)
-    scale = lr / (norm + 1)                             # (B,)
+    scale = lr / (norm * ratio.detach() + 1)            # (B,)
     # 2. W <- W - scale * g, broadcast over each tensor's trailing dims.
     return tuple(W - scale.view(B, *(1,) * (g.dim() - 1)) * g for W, g in zip(params, grad))
 
@@ -219,8 +239,11 @@ class CMS(nn.Module):
 
         grads: per level, grad_{W_l} L_s with the shapes of state.levels (already second
         order or detached, as the caller chose). Due levels take a normalized_step with the
-        mean G_l / n_l and reset G_l to zero; the others keep their weights.
+        mean G_l / n_l and their ratio S_l, then reset G_l and S_l to zero; the others keep
+        their weights. state.ratio must be set (by forward on this segment).
         """
+        if state.ratio is None:
+            raise ValueError("state.ratio is not set: run CMS.forward on the segment first")
         segment = state.segment + 1
         # 1. G_l += grad_{W_l} L_s.
         if state.grad_sum is None:
@@ -228,19 +251,21 @@ class CMS(nn.Module):
         else:
             grad_sum = tuple(tuple(G + g for G, g in zip(G_l, g_l)) for G_l, g_l in zip(state.grad_sum, grads))
 
-        levels, sums = [], []
-        for l, (params, G_l) in enumerate(zip(state.levels, grad_sum), start=1):
+        levels, sums, ratios = [], [], []
+        for l, (params, G_l, S_l) in enumerate(zip(state.levels, grad_sum, state.ratio), start=1):
             period = level_period(l, self.C_0)
             if segment % period == 0:
-                # 2. Due: step with the mean over the period's segments, then reset G_l.
-                #    The counter starts at each sequence's start, so n_l = period here.
+                # 2. Due: step with the mean over the period's segments and S_l, then reset
+                #    G_l and S_l. The counter starts at each sequence's start, so n_l = period.
                 mean = tuple(G / period for G in G_l)
-                levels.append(normalized_step(params, mean, self.inner_lr))
+                levels.append(normalized_step(params, mean, self.inner_lr, S_l))
                 sums.append(tuple(torch.zeros_like(G) for G in G_l))
+                ratios.append(torch.zeros_like(S_l))
             else:
                 levels.append(params)
                 sums.append(G_l)
-        return CMSState(tuple(levels), tuple(sums), segment)
+                ratios.append(S_l)
+        return CMSState(tuple(levels), tuple(sums), segment, tuple(ratios))
 
     @torch.no_grad()
     def level_drift(self, state: CMSState) -> Tensor:
@@ -250,28 +275,38 @@ class CMS(nn.Module):
         return torch.stack([sum((W - W0).pow(2).flatten(1).sum(1) for W, W0 in zip(params, init)).sqrt().mean()
                             for params, init in zip(state.levels, initial)])
 
-    def forward(self, n: Tensor, h_0: Tensor, state: CMSState, stats: dict | None = None) -> Tensor:
-        """CMS(n) = h_0 + sum_l g_l * h_l, as float32 (B, T, d).
+    def forward(self, n: Tensor, h_0: Tensor, state: CMSState, residual: Tensor,
+                stats: dict | None = None) -> tuple[Tensor, CMSState]:
+        """CMS(n) = h_0 + sum_l g_l * h_l, as float32 (B, T, d), and the state with each
+        level's ratio S_l updated to max(S_l, max_i ||phi_l(n_i)|| / ||x_i||).
 
-        stats: if given, receives "level_gates", the mean of each g_l, and "level_drift"
-        (see level_drift), both (L,) detached.
+        stats: if given, receives "level_gates", the mean of each g_l, "level_drift" (see
+        level_drift) and "level_ratio", this segment's ratio (mean over the batch), all (L,)
+        detached.
 
-        n:   post_attention_layernorm(z), (B, T, d)
-        h_0: base.mlp(n), (B, T, d), computed by the caller in the base dtype
+        n:        post_attention_layernorm(z), (B, T, d)
+        h_0:      base.mlp(n), (B, T, d), computed by the caller in the base dtype
+        residual: x, the layer's input, (B, T, d)
         """
         h_0 = h_0.float()
         if not state.levels:
-            return h_0
+            return h_0, state
         n32 = n.float()
-        # 1. h_0 plus the adaptive levels h_1..h_L.
-        h = [h_0] + [level_forward(params, n32) for params in state.levels]
-        # 2. Level gates from the concatenated outputs.
+        # 1. h_0 plus the adaptive levels h_l = W_down,l phi_l(n).
+        hidden = [level_hidden(params, n32) for params in state.levels]
+        h = [h_0] + [phi @ params[2].transpose(-1, -2) for phi, params in zip(hidden, state.levels)]
+        # 2. Running max of the activation ratio S_l since each level's last update.
+        segment_ratio = [activation_ratio(phi, residual) for phi in hidden]     # each (B,)
+        ratio = segment_ratio if state.ratio is None else [
+            torch.maximum(old, new) for old, new in zip(state.ratio, segment_ratio)]
+        # 3. Level gates from the concatenated outputs.
         gates = self.gates(h)                               # (L, B, T, d)
         if stats is not None:
             stats["level_gates"] = gates.mean(dim=(1, 2, 3)).detach()
             stats["level_drift"] = self.level_drift(state)
-        # 3. CMS(n) = h_0 + sum_l g_l * h_l.
+            stats["level_ratio"] = torch.stack([r.mean() for r in segment_ratio])
+        # 4. CMS(n) = h_0 + sum_l g_l * h_l.
         out = h_0
         for l, h_l in enumerate(h[1:]):
             out = out + gates[l] * h_l
-        return out
+        return out, replace(state, ratio=tuple(ratio))

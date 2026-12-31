@@ -15,7 +15,8 @@ Memory layer, one segment:
     g       = gate(a~, rms_normalize(d))
     z       = a + g * d                                 cast to the base dtype
     n       = post_attention_layernorm(z)               frozen
-    out     = a + CMS(n, mlp(n))                        mlp frozen; CMS levels per sequence
+    out     = a + CMS(n, mlp(n))                        mlp frozen; CMS levels per sequence;
+                                                        CMS also updates S_l from x (cms.py)
 
 A layer without memory skips the query, h, the write and d: o, mass = attn(x~, cos, sin),
 z = a, so n = a~.
@@ -93,8 +94,8 @@ class PotenLayer(nn.Module):
         Stats (all detached): "sink", "h" attention mass; "h_key_gain", "h_score_std" (memory
         layers, see PotenAttention.forward); "eta", "theta", "alpha" write-gate
         means, "g" injection-gate mean, "recall_before", "recall_after", "memory_drift"
-        (memory layers, see memory_stats); "level_gates" and "level_drift" (L,) when CMS has
-        levels.
+        (memory layers, see memory_stats); "level_gates", "level_drift" and "level_ratio" (L,)
+        when CMS has levels.
         """
         base = self.base
         # 1. Pre-norm the input.
@@ -134,6 +135,6 @@ class PotenLayer(nn.Module):
             z_norm = attn_norm
 
         # 6. CMS: the frozen MLP plus the gated adaptive levels.
-        cms_out = self.cms(z_norm, base.mlp(z_norm), state.cms, stats=mass)
+        cms_out, cms_state = self.cms(z_norm, base.mlp(z_norm), state.cms, x, stats=mass)
         out = attn + cms_out.to(attn.dtype)
-        return (out, LayerState(memory, state.cms), mass)
+        return (out, LayerState(memory, cms_state), mass)

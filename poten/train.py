@@ -22,7 +22,7 @@ keeps a direct path to the initial values:
 
     M   <- M_0 + (M - M_0).detach()          each memory layer
     W_l <- W_l0 + (W_l - W_l0).detach()      each CMS level
-    U, G_l <- detached
+    U, G_l, S_l <- detached
 
 Parameter groups (AdamW, betas (0.9, 0.95)):
     bias      b, b_sink, h-key gain                           lr_bias, no weight decay
@@ -147,7 +147,8 @@ def cut(model: PotenModel, states: list[LayerState]) -> list[LayerState]:
         grad_sum = None
         if st.cms.grad_sum is not None:
             grad_sum = tuple(tuple(G.detach() for G in G_l) for G_l in st.cms.grad_sum)
-        out.append(LayerState(memory, CMSState(levels, grad_sum, st.cms.segment)))
+        ratio = None if st.cms.ratio is None else tuple(r.detach() for r in st.cms.ratio)
+        out.append(LayerState(memory, CMSState(levels, grad_sum, st.cms.segment, ratio)))
     return out
 
 
@@ -249,6 +250,7 @@ def validate(model: PotenModel, tokens: Tensor, C: int, sources: list[str] | Non
         memory_drift  {memory layer: [||M_t - M_0|| per segment index]}
         level_drift   [per segment index: (L,) ||W_l - W_l0|| of the weights it used, mean
                       over layers]
+        level_ratio   {layer: (L,) max_i ||phi_l(n_i)|| / ||x_i|| per segment, mean over segments}
     """
     nll, ref_nll, masses = [], [], []
     with torch.no_grad():
@@ -272,6 +274,7 @@ def validate(model: PotenModel, tokens: Tensor, C: int, sources: list[str] | Non
             "boundary": boundary_loss(nll, C),
             "mass": mean_mass(masses, model.memory_layers),
             "gates": {key: layer_means(masses, key) for key in ("g", "level_gates", "eta", "theta", "alpha")},
+            "level_ratio": layer_means(masses, "level_ratio"),
             "h_keys": {"gain": layer_means(masses, "h_key_gain"), "score_std": layer_means(masses, "h_score_std")},
             "recall": {key: layer_means(masses, f"recall_{key}") for key in ("before", "after")},
             "memory_drift": segment_means(masses, "memory_drift", n_segments),
