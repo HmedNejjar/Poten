@@ -99,6 +99,24 @@ def test_pooling_matches_window_loop():
         torch.testing.assert_close(xbar[:, j], (weights[..., None] * x[:, s:e + 1]).sum(1))
 
 
+@pytest.mark.parametrize("T", [10, 6, 1])
+def test_pooling_gradients_match_window_loop(T):
+    # Full and short segments: the masked softmax passes the same gradient to x and the scores.
+    def pooled(fn):
+        g = torch.Generator().manual_seed(1)
+        x = torch.randn(2, T, 5, generator=g, dtype=DT, requires_grad=True)
+        scores = torch.randn(2, T, generator=g, dtype=DT, requires_grad=True)
+        out = fn(x, scores, window_ends(10, 0.3, T))
+        return torch.autograd.grad((out ** 2).sum(), (x, scores))
+
+    def loop(x, scores, ends):
+        return torch.stack([(scores[:, s:e + 1].softmax(-1)[..., None] * x[:, s:e + 1]).sum(1)
+                            for s, e in window_slices(ends.tolist())], dim=1)
+
+    for a, b in zip(pooled(pool_windows), pooled(loop)):
+        torch.testing.assert_close(a, b)
+
+
 def test_zero_scores_give_window_mean():
     x = torch.randn(2, 8, 4, dtype=DT)
     xbar = pool_windows(x, torch.zeros(2, 8, dtype=DT), window_ends(8, 0.25, 8))

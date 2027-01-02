@@ -13,6 +13,7 @@ n_kept is the count actually used in this segment: N_h, or fewer for a short las
 x is the layer's input RMSNorm output (memory_query.pool_input = normed).
 """
 
+import functools
 import math
 from fractions import Fraction
 import torch
@@ -26,12 +27,15 @@ def n_windows(C: int, rho: float) -> int:
     return max(1, math.ceil(Fraction(str(rho)) * C))
 
 
+@functools.lru_cache(maxsize=64)
 def window_ends(C: int, rho: float, T: int, device=None) -> Tensor:
     """Last token index of each window kept in a segment of T <= C tokens, shape (n_kept,), int64.
 
     Ends come from the full segment, end_j = ceil((j + 1) * C / N_h) - 1. Windows that
     start at or after T are dropped, and the last kept end is clipped to T - 1, so
     n_kept = N_h for a full segment and n_kept <= N_h for a short last one.
+    Cached per (C, rho, T, device), so a segment does not copy the ends to the GPU again;
+    callers must not modify the returned tensor.
     """
     N_h = n_windows(C, rho)
     ends = [((j + 1) * C + N_h - 1) // N_h - 1 for j in range(N_h)] # ceil((j + 1) * C / N_h) - 1
@@ -50,17 +54,18 @@ def visibility_mask(ends: Tensor, T: int) -> Tensor:
 
 
 def pool_windows(x: Tensor, scores: Tensor, ends: Tensor) -> Tensor:
-    """Softmax-weighted sum of each window's tokens.
+    """Softmax-weighted sum of each window's tokens, for all windows at once.
 
     x: (B, T, d). scores: (B, T). ends: (n_kept,) from window_ends.
     Returns xbar: (B, n_kept, d), where xbar_j = sum_{i in W_j} softmax_{W_j}(scores)_i x_i.
+    The window softmax is a softmax over all T tokens with the scores outside W_j set to
+    -inf, so every window is pooled by one masked softmax and one batched matmul.
     """
     starts = torch.cat([ends.new_zeros(1), ends[:-1] + 1])
-    pooled = []
-    for s, e in zip(starts.tolist(), ends.tolist()):
-        weights = scores[:, s:e + 1].softmax(dim=-1)
-        pooled.append((weights[..., None] * x[:, s:e + 1]).sum(1))  # (B, d)
-    return torch.stack(pooled, dim=1)                               # (B, n_kept, d)
+    position = torch.arange(x.shape[1], device=x.device)
+    inside = (position[None, :] >= starts[:, None]) & (position[None, :] <= ends[:, None])   # (n_kept, T)
+    weights = scores[:, None, :].masked_fill(~inside, float("-inf")).softmax(dim=-1)        # (B, n_kept, T)
+    return weights @ x                                              # (B, n_kept, d)
 
 
 class MemoryQuery(nn.Module):

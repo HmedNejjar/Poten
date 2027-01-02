@@ -95,7 +95,7 @@ def test_param_groups_cover_every_added_parameter_once():
                  "layers.3.discrepancy.gate.b_g", "layers.0.cms.gates.b"):
         assert group_of(name) == "no_decay"
     for name in ("layers.3.memory.W1", "layers.3.Wk_w", "layers.0.attn.K_sink",
-                 "layers.0.cms.W_down.0", "layers.3.discrepancy.Wo_cms"):
+                 "layers.0.cms.W_down", "layers.3.discrepancy.Wo_cms"):
         assert group_of(name) == "decay"
     assert (groups["bias"]["lr"], groups["bias"]["weight_decay"]) == (cfg.train.lr_bias, 0.0)
     assert (groups["no_decay"]["lr"], groups["no_decay"]["weight_decay"]) == (cfg.train.lr, 0.0)
@@ -144,23 +144,23 @@ def test_cut_keeps_values_and_frees_the_graph():
     after = cut(model, states)
     for st, new, layer in zip(states, after, model.layers):
         assert new.cms.segment == st.cms.segment
-        pairs = list(zip(st.cms.levels, new.cms.levels)) + list(zip(st.cms.grad_sum, new.cms.grad_sum))
-        pairs.append((st.cms.ratio, new.cms.ratio))
+        pairs = [(st.cms.levels, new.cms.levels), (st.cms.grad_sum, new.cms.grad_sum),
+                 ((st.cms.ratio,), (new.cms.ratio,))]
         if st.memory is not None:
             pairs += [(st.memory.M_params, new.memory.M_params), (st.memory.U, new.memory.U)]
         for old_group, new_group in pairs:
             for x, y in zip(old_group, new_group):
                 torch.testing.assert_close(y, x)
         # What depends on the parameters now is only the direct path to the initial values.
-        for G_l in new.cms.grad_sum:
-            assert not any(G.requires_grad for G in G_l)
+        assert not any(G.requires_grad for G in new.cms.grad_sum)
+        assert not new.cms.ratio.requires_grad
         if new.memory is not None:
             assert not any(u.requires_grad for u in new.memory.U)
             grads = torch.autograd.grad(sum(M.sum() for M in new.memory.M_params), layer.memory.initial())
             for g, p0 in zip(grads, layer.memory.initial()):
                 torch.testing.assert_close(g, torch.full_like(p0, 2.0))    # d/dM_0 of B = 2 copies
-        initial = (layer.cms.W_gate[0], layer.cms.W_up[0], layer.cms.W_down[0])
-        grads = torch.autograd.grad(sum(W.sum() for W in new.cms.levels[0]), initial)
+        initial = layer.cms.initial_levels()
+        grads = torch.autograd.grad(sum(W.sum() for W in new.cms.levels), initial)
         for g, p0 in zip(grads, initial):
             torch.testing.assert_close(g, torch.full_like(p0, 2.0))
 

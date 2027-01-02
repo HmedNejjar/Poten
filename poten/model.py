@@ -63,8 +63,11 @@ class PotenModel(nn.Module):
     def init_state(self, batch: int) -> list[LayerState]:
         return [layer.init_state(batch) for layer in self.layers]
 
-    def forward_segment(self, tokens: Tensor, states: list[LayerState]) -> tuple[Tensor, list[LayerState], list[dict]]:
+    def forward_segment(self, tokens: Tensor, states: list[LayerState], stats: bool = True
+                        ) -> tuple[Tensor, list[LayerState], list[dict]]:
         """One segment, tokens (B, T) with T <= C -> logits (B, T, vocab), new states, mass per layer.
+
+        stats=False skips every diagnostic (training steps log none); each layer's dict is empty.
         """
         inner = self.base.model
         B, T = tokens.shape
@@ -81,7 +84,7 @@ class PotenModel(nn.Module):
         # 3. Run each Poten layer, threading the hidden state and memory state.
         new_states, masses = [], []
         for layer, state in zip(self.layers, states):
-            x, state, mass = layer(x, state, cos, sin)
+            x, state, mass = layer(x, state, cos, sin, stats=stats)
             new_states.append(state)
             masses.append(mass)
             
@@ -106,17 +109,15 @@ class PotenModel(nn.Module):
 
         # 1. One backward for every layer's level weights. retain_graph: the outer loss still
         #    needs this segment's graph in training (in eval the caller detaches afterwards).
-        weights = [W for st in states for params in st.cms.levels for W in params]
+        weights = [W for st in states for W in st.cms.levels]
         grads = torch.autograd.grad(loss, weights, create_graph=create_graph, retain_graph=True)
 
-        # 2. Split the flat gradients back into (layer, level, matrix) and update each layer.
+        # 2. Split the flat gradients back into (layer, matrix) and update each layer.
         new_states, i = [], 0
         for layer, st in zip(self.layers, states):
-            per_level = []
-            for params in st.cms.levels:
-                per_level.append(tuple(grads[i:i + len(params)]))
-                i += len(params)
-            new_states.append(LayerState(st.memory, layer.cms.inner_update(st.cms, tuple(per_level))))
+            n = len(st.cms.levels)
+            new_states.append(LayerState(st.memory, layer.cms.inner_update(st.cms, tuple(grads[i:i + n]))))
+            i += n
         return new_states
 
     @staticmethod
@@ -128,26 +129,26 @@ class PotenModel(nn.Module):
         (into M_{s-1}, which they wrote), unlike eval, and at a cost growing with s.
         The outer gradient still flows through the alias to the initial weights.
         """
-        return [replace(st, cms=replace(st.cms, levels=tuple(tuple(W.view_as(W) for W in params) for params in st.cms.levels))) for st in states]
+        return [replace(st, cms=replace(st.cms, levels=tuple(W.view_as(W) for W in st.cms.levels))) for st in states]
 
     @staticmethod
     def fresh_level_leaves(states: list[LayerState]) -> list[LayerState]:
         """Eval only: detach every layer's level weights into new leaves that require grad,
         so the inner gradient can be taken without a graph back to the initial weights."""
-        return [replace(st, cms=replace(st.cms, levels=tuple(tuple(W.detach().requires_grad_() for W in params) for params in st.cms.levels))) for st in states]
+        return [replace(st, cms=replace(st.cms, levels=tuple(W.detach().requires_grad_() for W in st.cms.levels))) for st in states]
 
     @staticmethod
     def detach_states(states: list[LayerState]) -> list[LayerState]:
         """Eval only: detach all state (M, level weights, G_l) so no graph grows across segments."""
         def detach(group):
-            return None if group is None else tuple(tuple(t.detach() for t in params) for params in group)
+            return None if group is None else tuple(t.detach() for t in group)
 
         out = []
         for st in states:
             memory = None
             if st.memory is not None:
                 memory = MemoryState(tuple(t.detach() for t in st.memory.M_params), tuple(t.detach() for t in st.memory.U))
-            ratio = None if st.cms.ratio is None else tuple(r.detach() for r in st.cms.ratio)
+            ratio = None if st.cms.ratio is None else st.cms.ratio.detach()
             out.append(LayerState(memory, CMSState(detach(st.cms.levels), detach(st.cms.grad_sum), st.cms.segment, ratio)))
         return out
 

@@ -58,8 +58,7 @@ def activate_memory_rows(model):
 
     for layer in model.layers:
         randomize(layer.attn, "K_sink", "V_sink")
-        for w in layer.cms.W_down:
-            w.copy_(torch.randn(w.shape, generator=g) * 0.1)
+        randomize(layer.cms, "W_down", std=0.1)
         randomize(layer.cms.gates, "U", std=0.1)
         if layer.has_memory:
             randomize(layer.attn, "Wk_h", "Wv_h")
@@ -87,9 +86,8 @@ def test_base_frozen_and_added_parameters_float32():
             "attn.Wk_h", "attn.Wv_h", "attn.b", "attn.K_sink", "attn.V_sink", "attn.b_sink"} <= memory_names
     plain_names = {n.split(".", 2)[2] for n in added if n.startswith("layers.0.")}
     assert {"discrepancy.Wo_cms", "discrepancy.gate.U_a", "discrepancy.gate.b_g"} <= memory_names
-    cms_names = {"cms.W_gate.0", "cms.W_up.0", "cms.W_down.0", "cms.gates.V", "cms.gates.U", "cms.gates.b"}
-    assert plain_names == {"attn.K_sink", "attn.V_sink", "attn.b_sink"} | {
-        f"cms.{w}.{l}" for w in ("W_gate", "W_up", "W_down") for l in range(3)} | cms_names
+    cms_names = {"cms.W_gate", "cms.W_up", "cms.W_down", "cms.gates.V", "cms.gates.U", "cms.gates.b"}
+    assert plain_names == {"attn.K_sink", "attn.V_sink", "attn.b_sink"} | cms_names
 
 
 def test_state_only_in_memory_layers():
@@ -212,11 +210,26 @@ def test_initial_gradients_stop_at_h():
     assert added["layers.3.query.Wq"].grad is None or added["layers.3.query.Wq"].grad.abs().sum() == 0
 
 
+@torch.no_grad()
+def test_stats_off_changes_nothing_but_the_stats():
+    model = tiny_model()
+    activate_memory_rows(model)
+    toks = tokens()[:, :C]
+    with_stats, states_a, masses = model.forward_segment(toks, model.init_state(2))
+    without, states_b, empty = model.forward_segment(toks, model.init_state(2), stats=False)
+    assert torch.equal(with_stats, without)
+    assert all(m for m in masses) and all(m == {} for m in empty)
+    for a, b in zip(states_a, states_b):
+        assert torch.equal(a.cms.ratio, b.cms.ratio)
+        if a.memory is not None:
+            assert all(torch.equal(x, y) for x, y in zip(a.memory.M_params, b.memory.M_params))
+
+
 # --- CMS inner step (6b) ---------------------------------------------------------------------
 
 def level_weights(states):
     """Every layer's level weights, flat in the order cms_inner_step uses."""
-    return [W for st in states for params in st.cms.levels for W in params]
+    return [W for st in states for W in st.cms.levels]
 
 
 def run_segments(model, toks, create_graph=False):
@@ -244,15 +257,16 @@ def test_levels_update_exactly_on_schedule_and_by_less_than_lr_over_ratio():
         for layer_before, layer_after, S in zip(previous, states, ratio):
             assert layer_after.cms.segment == s
             for l in (1, 2, 3):
-                old, new = layer_before.cms.levels[l - 1], layer_after.cms.levels[l - 1]
+                old = [W[:, l - 1] for W in layer_before.cms.levels]
+                new = [W[:, l - 1] for W in layer_after.cms.levels]
                 moved = torch.cat([(b - a).reshape(2, -1) for a, b in zip(old, new)], dim=1).norm(dim=1)
                 if l in expected.get(s, set()):
                     # ||Delta W_l|| = lr ||g|| / (||g|| S + 1) < lr / S
-                    assert (moved > 0).all() and (moved * S[l - 1] < lr).all()
-                    assert (layer_after.cms.ratio[l - 1] == 0).all()       # S_l resets
+                    assert (moved > 0).all() and (moved * S[:, l - 1] < lr).all()
+                    assert (layer_after.cms.ratio[:, l - 1] == 0).all()    # S_l resets
                 else:
                     assert (moved == 0).all()
-                    assert torch.equal(layer_after.cms.ratio[l - 1], S[l - 1])
+                    assert torch.equal(layer_after.cms.ratio[:, l - 1], S[:, l - 1])
         previous = states
 
 
@@ -273,18 +287,22 @@ def test_inner_step_matches_manual_autograd():
         states = model.cms_inner_step(logits, seg, states, create_graph=False)
     # After segment 2 only level 1 has updated, with the mean of the two segments' gradients.
     for k, st in enumerate(states):
+        idx = slice(k * 3, k * 3 + 3)                           # this layer's (W_gate, W_up, W_down)
         for l in range(L):
-            idx = slice((k * L + l) * 3, (k * L + l) * 3 + 3)
-            g_sum = tuple(a + b for a, b in zip(grads[0][idx], grads[1][idx]))
+            level = slice(l, l + 1)
+            g_sum = tuple(a[:, level] + b[:, level] for a, b in zip(grads[0][idx], grads[1][idx]))
+            start = tuple(W[:, level] for W in initial[idx])
+            now = tuple(W[:, level] for W in st.cms.levels)
+            G_now = tuple(G[:, level] for G in st.cms.grad_sum)
             if l == 0:
-                expected = normalized_step(tuple(initial[idx]), tuple(g / 2 for g in g_sum), lr, ratios[k][l])
-                for x, y in zip(st.cms.levels[l], expected):
+                expected = normalized_step(start, tuple(g / 2 for g in g_sum), lr, ratios[k][:, level])
+                for x, y in zip(now, expected):
                     torch.testing.assert_close(x, y)
-                assert all((G == 0).all() for G in st.cms.grad_sum[l])
+                assert all((G == 0).all() for G in G_now)
             else:
-                for x, y in zip(st.cms.levels[l], initial[idx]):
+                for x, y in zip(now, start):
                     assert torch.equal(x, y)
-                for G, g in zip(st.cms.grad_sum[l], g_sum):
+                for G, g in zip(G_now, g_sum):
                     torch.testing.assert_close(G, g)
 
 
@@ -321,8 +339,7 @@ def test_eval_and_training_forward_agree():
     torch.testing.assert_close(eval_logits, train_logits.detach())
     assert not eval_logits.requires_grad
     for st in eval_states:
-        tensors = [W for params in st.cms.levels for W in params]
-        tensors += [G for params in st.cms.grad_sum for G in params]
+        tensors = [*st.cms.levels, *st.cms.grad_sum]
         if st.memory is not None:
             tensors += [*st.memory.M_params, *st.memory.U]
         assert not any(t.requires_grad for t in tensors)
@@ -359,7 +376,7 @@ def test_first_and_second_order_both_train_and_differ():
         assert all(g is not None and torch.isfinite(g).all() for g in grads.values())
         # Through two CMS updates with the memory active, the writes still get gradients.
         assert grads["layers.3.Wk_w"].abs().sum() > 0
-        assert grads["layers.0.cms.W_down.0"].abs().sum() > 0
+        assert grads["layers.0.cms.W_down"].abs().sum() > 0
     diff = max((first[n] - second[n]).abs().max() / (second[n].abs().max() + 1e-12) for n in first)
     assert diff > 1e-4
 

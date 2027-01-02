@@ -160,12 +160,14 @@ class PotenAttention(nn.Module):
         scores = Q.float() @ repeat_kv(K_h.float(), self.n_rep).transpose(-1, -2) * self.scaling
         return masked_column_std(scores, visible.to(scores.device))
 
-    def forward(self, x: Tensor, cos: Tensor, sin: Tensor, h: Tensor | None = None, visible: Tensor | None = None) -> tuple[Tensor, dict]:
+    def forward(self, x: Tensor, cos: Tensor, sin: Tensor, h: Tensor | None = None, visible: Tensor | None = None,
+                stats: bool = True) -> tuple[Tensor, dict]:
         """x: input-normed segment (B, T, d). h: memory read (B, n_kept, d_k) or None.
 
         Returns the attention output (B, T, d), before the residual, and stats (float32
         scalars, detached): the mean softmax mass on sink rows and on h rows; in memory layers
-        also "h_key_gain" and "h_score_std" (see h_score_std).
+        also "h_key_gain" and "h_score_std" (see h_score_std). stats=False skips them and
+        returns an empty dict (training steps, where nothing is logged).
         """
         if self.has_memory != (h is not None):
             raise ValueError("pass h (and visible) exactly in memory layers")
@@ -178,6 +180,9 @@ class PotenAttention(nn.Module):
 
         weights = attention_weights(Q, K, self.score_bias(T, n_kept, visible, x.device), cast(float, self.scaling))
         out = (weights.to(V.dtype) @ V).transpose(1, 2).reshape(B, T, -1)
+        o_proj = cast(nn.Module, self.base.o_proj)
+        if not stats:
+            return (o_proj(out), {})
         mass = {
             "sink": weights[..., :self.n_sink].sum(-1).mean().detach(),
             "h": weights[..., self.n_sink:self.n_sink + n_kept].sum(-1).mean().detach(),
@@ -185,5 +190,4 @@ class PotenAttention(nn.Module):
         if self.has_memory:
             mass["h_key_gain"] = self.h_key_gain.detach()
             mass["h_score_std"] = self.h_score_std(Q, K_e[:, :, self.n_sink:], visible)
-        o_proj = cast(nn.Module, self.base.o_proj)
         return (o_proj(out), mass)

@@ -141,13 +141,9 @@ def cut(model: PotenModel, states: list[LayerState]) -> list[LayerState]:
         if st.memory is not None:
             M = tuple(p0 + (p - p0).detach() for p, p0 in zip(st.memory.M_params, layer.memory.initial()))
             memory = MemoryState(M, tuple(u.detach() for u in st.memory.U))
-        initial = zip(layer.cms.W_gate, layer.cms.W_up, layer.cms.W_down)
-        levels = tuple(tuple(w0 + (w - w0).detach() for w, w0 in zip(params, init))
-                       for params, init in zip(st.cms.levels, initial))
-        grad_sum = None
-        if st.cms.grad_sum is not None:
-            grad_sum = tuple(tuple(G.detach() for G in G_l) for G_l in st.cms.grad_sum)
-        ratio = None if st.cms.ratio is None else tuple(r.detach() for r in st.cms.ratio)
+        levels = tuple(w0 + (w - w0).detach() for w, w0 in zip(st.cms.levels, layer.cms.initial_levels()))
+        grad_sum = None if st.cms.grad_sum is None else tuple(G.detach() for G in st.cms.grad_sum)
+        ratio = None if st.cms.ratio is None else st.cms.ratio.detach()
         out.append(LayerState(memory, CMSState(levels, grad_sum, st.cms.segment, ratio)))
     return out
 
@@ -180,7 +176,7 @@ def backward_sequences(model: PotenModel, tokens: Tensor, K: int, scale: float) 
             seg = tokens[:, s:s + C]
             # The training segment, as in PotenModel.forward.
             states = model.segment_level_views(states)
-            logits, states, _ = model.forward_segment(seg, states)
+            logits, states, _ = model.forward_segment(seg, states, stats=False)   # nothing is logged
             states = model.cms_inner_step(logits, seg, states, model.second_order)
             # Predictions from positions s .. end-1; the last one targets the next segment's first token.
             end = min(s + C, L - 1)

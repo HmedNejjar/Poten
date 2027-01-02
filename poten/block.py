@@ -87,7 +87,7 @@ class PotenLayer(nn.Module):
         return {"recall_before": recall[0], "recall_after": recall[1],
                 "memory_drift": drift_sq.sqrt().mean()}
 
-    def forward(self, x: Tensor, state: LayerState, cos: Tensor, sin: Tensor
+    def forward(self, x: Tensor, state: LayerState, cos: Tensor, sin: Tensor, stats: bool = True
                 ) -> tuple[Tensor, LayerState, dict]:
         """x: (B, T, d) in the base dtype -> out (B, T, d), the new state, and per-layer stats.
 
@@ -95,7 +95,7 @@ class PotenLayer(nn.Module):
         layers, see PotenAttention.forward); "eta", "theta", "alpha" write-gate
         means, "g" injection-gate mean, "recall_before", "recall_after", "memory_drift"
         (memory layers, see memory_stats); "level_gates", "level_drift" and "level_ratio" (L,)
-        when CMS has levels.
+        when CMS has levels. stats=False computes none of them and returns an empty dict.
         """
         base = self.base
         # 1. Pre-norm the input.
@@ -106,10 +106,10 @@ class PotenLayer(nn.Module):
             q, visible = self.query(pooled)                       # extract query and visibility
             h = self.memory.query(state.memory, q)                # read M_{t-1}, before the write
             # 2. Attention over [sink ; h ; x].
-            o, mass = self.attn(x_norm, cos, sin, h, visible)
+            o, mass = self.attn(x_norm, cos, sin, h, visible, stats=stats)
         else:
             # 2. Plain attention, no memory context.
-            o, mass = self.attn(x_norm, cos, sin)
+            o, mass = self.attn(x_norm, cos, sin, stats=stats)
         # 3. Residual + post-norm.
         attn = x + o
         attn_norm = base.post_attention_layernorm(attn)
@@ -121,20 +121,22 @@ class PotenLayer(nn.Module):
             k, v = attn32 @ self.Wk_w.T, attn32 @ self.Wv_w.T          # (B, T, d_k)
             eta, theta, alpha = self.gates(attn32)
             memory = self.write(state.memory, k, v, eta, theta, alpha, self.chunk_size)
-            mass.update(eta=eta.mean().detach(), theta=theta.mean().detach(), alpha=alpha.mean().detach())
-            mass.update(self.memory_stats(state.memory, memory, k, v))
+            if stats:
+                mass.update(eta=eta.mean().detach(), theta=theta.mean().detach(), alpha=alpha.mean().detach())
+                mass.update(self.memory_stats(state.memory, memory, k, v))
 
             # 5. Discrepancy from M_{t-1} (pre-write), injected into this segment.
             d = self.discrepancy(attn.float(), base.input_layernorm(attn).float(),
                                  self.query.Wq, self.memory, state.memory)
             g = self.discrepancy.gate(attn32, rms_normalize(d))
-            mass["g"] = g.mean().detach()
+            if stats:
+                mass["g"] = g.mean().detach()
             z = (attn.float() + g * d).to(attn.dtype)
             z_norm = base.post_attention_layernorm(z)
         else:
             z_norm = attn_norm
 
         # 6. CMS: the frozen MLP plus the gated adaptive levels.
-        cms_out, cms_state = self.cms(z_norm, base.mlp(z_norm), state.cms, x, stats=mass)
+        cms_out, cms_state = self.cms(z_norm, base.mlp(z_norm), state.cms, x, stats=mass if stats else None)
         out = attn + cms_out.to(attn.dtype)
         return (out, LayerState(memory, cms_state), mass)
