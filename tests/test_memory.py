@@ -109,6 +109,28 @@ def test_parallel_matches_reference(chunk_size):
         torch.testing.assert_close(a, b)
 
 
+@pytest.mark.parametrize("chunk_size", [1, 4, 16, 64])
+def test_outer_gradients_match_reference(chunk_size):
+    # The closed-form write must pass the same gradient to the memory and the write inputs
+    # as differentiating the autograd reference loop (second order in training).
+    def grads_of(fn):
+        params = random_params(requires_grad=True)
+        inputs = tuple(t.requires_grad_(True) for t in random_inputs())
+        out_params, out_U = fn(params, *inputs)
+        loss = sum((p ** 2).sum() for p in out_params) + sum((u ** 3).sum() for u in out_U)
+        return torch.autograd.grad(loss, params + inputs)
+
+    def closed(params, k, v, eta, theta, alpha):
+        out = write(state_of(params), k, v, eta, theta, alpha, chunk_size)
+        return out.M_params, out.U
+
+    def reference(params, k, v, eta, theta, alpha):
+        return write_reference(params, k, v, eta, theta, alpha, chunk_size)
+
+    for a, b in zip(grads_of(closed), grads_of(reference)):
+        torch.testing.assert_close(a, b)
+
+
 def test_batch_rows_are_independent():
     params = random_params(B=3)
     k, v, eta, theta, alpha = random_inputs(B=3)
